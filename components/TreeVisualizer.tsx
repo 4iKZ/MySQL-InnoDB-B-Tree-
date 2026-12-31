@@ -64,7 +64,7 @@ const TreeVisualizer: React.FC<TreeVisualizerProps> = ({ root, onNodeClick, inde
     const rootHierarchy = d3.hierarchy(hierarchyData);
 
     // Increase node separation to prevent overlap
-    const treeLayout = d3.tree().nodeSize([nodeWidth + 40, nodeHeight + 80]);
+    const treeLayout = d3.tree<any>().nodeSize([nodeWidth + 40, nodeHeight + 80]);
     
     const treeData = treeLayout(rootHierarchy);
 

@@ -446,10 +446,10 @@ function assertSeparatorInvariants(node: any) {
       if (!n.keys || n.keys.length === 0) return { min: Infinity, max: -Infinity };
       return { min: n.keys[0], max: n.keys[n.keys.length - 1] };
     }
-    const ranges = (n.children || []).map(getRange);
+    const ranges: Array<{ min: number; max: number }> = (n.children || []).map(getRange);
     return {
-      min: Math.min(...ranges.map(r => r.min)),
-      max: Math.max(...ranges.map(r => r.max)),
+      min: Math.min(...ranges.map((r: { min: number; max: number }) => r.min)),
+      max: Math.max(...ranges.map((r: { min: number; max: number }) => r.max)),
     };
   };
 

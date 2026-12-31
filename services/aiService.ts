@@ -1,4 +1,3 @@
-import { GoogleGenAI } from "@google/genai";
 import { AIConfig, AIProvider } from "../types";
 
 export class AIService {
@@ -46,6 +45,7 @@ export class AIService {
 
   private async callGemini(prompt: string): Promise<string> {
     const apiKey = this.config.apiKey;
+    const { GoogleGenAI } = await import("@google/genai");
     
     const ai = new GoogleGenAI({ apiKey });
     const response = await ai.models.generateContent({
