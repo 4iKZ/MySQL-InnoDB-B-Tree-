@@ -11,9 +11,6 @@ interface ErrorBoundaryState {
 }
 
 class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  // Explicit declarations keep type-checking clean even when @types/react is not installed
-  declare props: Readonly<ErrorBoundaryProps>;
-  declare setState: React.Component<ErrorBoundaryProps, ErrorBoundaryState>['setState'];
   state: ErrorBoundaryState = {
     hasError: false,
     errorMessage: '',

@@ -5,14 +5,41 @@ export interface TableRow {
   age: number;
 }
 
+export interface SecondaryLeafEntry {
+  key: number;
+  pk: number;
+}
+
 export interface BPlusTreeNode {
   keys: number[]; // The index keys (IDs or Ages)
   children: BPlusTreeNode[]; // Pointers to child nodes (for internal nodes)
   isLeaf: boolean;
-  next: BPlusTreeNode | null; // Pointer to next leaf (for linked list)
-  data: TableRow[][]; // Actual row data (2D array to support duplicate keys)
+  next: BPlusTreeNode | null; // Pointer to next leaf (for doubly linked list)
+  prev: BPlusTreeNode | null; // Pointer to previous leaf (for doubly linked list)
+  data: TableRow[][]; // Actual row data slots (1 record per slot; kept 2D for visualizer compatibility)
   id: string; // Unique ID for visualization mapping
   parent: BPlusTreeNode | null;
+  separatorPks?: number[]; // Primary key tie-breakers aligned with internal keys for non-unique secondary indexes
+}
+
+export interface SerializableBPlusTreeNode {
+  id: string;
+  isLeaf: boolean;
+  keys: number[];
+  next: { id: string; isLeaf: boolean } | null;
+  prev: { id: string; isLeaf: boolean } | null;
+  separatorPks?: number[];
+  data?: TableRow[][] | SecondaryLeafEntry[][];
+  children?: SerializableBPlusTreeNode[];
+}
+
+export interface SearchResult {
+  found: boolean;
+  rows: TableRow[];
+  visitedNodeIds: string[];
+  pageIOs: number;
+  backToTableIOs: number;
+  steps: string[];
 }
 
 // AI Configuration Types
@@ -34,7 +61,7 @@ export const DEFAULT_AI_CONFIG: Record<AIProvider, AIConfig> = {
     provider: AIProvider.GEMINI,
     apiKey: '',
     baseUrl: '',
-    model: 'gemini-3-flash-preview',
+    model: 'gemini-2.5-flash',
   },
   [AIProvider.SILICONFLOW]: {
     provider: AIProvider.SILICONFLOW,

@@ -1,12 +1,88 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { BPlusTree } from './utils/bPlusTreeLogic';
-import { TableRow, AIConfig, DEFAULT_AI_CONFIG, AIProvider } from './types';
+import { TableRow, AIConfig, DEFAULT_AI_CONFIG, AIProvider, SearchResult } from './types';
 import TreeVisualizer from './components/TreeVisualizer';
 import DataTable from './components/DataTable';
 import SettingsModal from './components/SettingsModal';
 import Toast, { ToastItem, ToastVariant } from './components/Toast';
-import { AIService } from './services/aiService';
-import { Bot, Settings, Info, Sparkles, MousePointerClick, Layers, FileCode, Database } from 'lucide-react';
+import { AIService, AIServiceError } from './services/aiService';
+import { Bot, Settings, Info, Sparkles, MousePointerClick, Layers, FileCode, Database, Search, ArrowRightLeft, X } from 'lucide-react';
+
+const AI_CONFIG_STORAGE_KEY = 'innodb_viz_ai_config';
+const MAX_CONTEXT_JSON_LENGTH = 12_000;
+
+const CLUSTERED_SYSTEM_INSTRUCTION =
+    '你是一个精通 MySQL InnoDB 数据库内核的专家。请结合提供的聚簇索引（Clustered Index，主键 ID）B+ 树 JSON 数据，使用通俗易懂的中文向用户解释根节点、非叶子节点与叶子节点的关系，说明为什么叶子节点保存完整行数据以及 B+ 树如何减少 IO 并支持范围查询，并结合数据中的具体 ID 举例。';
+
+const SECONDARY_SYSTEM_INSTRUCTION =
+    '你是一个精通 MySQL InnoDB 数据库内核的专家。请结合提供的非聚簇索引（Secondary Index，Age）B+ 树 JSON 数据，使用通俗易懂的中文向用户解释根节点、非叶子节点与叶子节点的关系，说明为什么叶子节点只保存索引键和主键 ID、什么是回表查询（Row Lookup），并结合数据中的具体 Age 和 ID 举例。';
+
+const DDL_SYSTEM_INSTRUCTION =
+    '你是一个精通 MySQL InnoDB 数据库内核的专家。请根据提供的 SQL（CREATE TABLE、CREATE INDEX 与 INSERT 语句），使用通俗易懂的中文解释表定义、聚簇索引与辅助索引在 InnoDB 中的存储方式及作用，并结合语句中的字段与数据举例说明。';
+
+const isValidProvider = (value: unknown): value is AIProvider =>
+    typeof value === 'string' && Object.values(AIProvider).includes(value as AIProvider);
+
+const loadSavedConfig = (): AIConfig => {
+    const fallback = DEFAULT_AI_CONFIG[AIProvider.GEMINI];
+    try {
+        const savedConfig = localStorage.getItem(AI_CONFIG_STORAGE_KEY);
+        if (!savedConfig) return fallback;
+        const parsed: unknown = JSON.parse(savedConfig);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return fallback;
+        }
+        const record = parsed as Record<string, unknown>;
+        const provider = isValidProvider(record.provider) ? record.provider : AIProvider.GEMINI;
+        const defaults = DEFAULT_AI_CONFIG[provider];
+        return {
+            provider,
+            apiKey: typeof record.apiKey === 'string' ? record.apiKey : defaults.apiKey,
+            baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : defaults.baseUrl,
+            model: typeof record.model === 'string' && record.model.trim() !== '' ? record.model : defaults.model,
+        };
+    } catch (e) {
+        console.error('Failed to load saved AI config:', e);
+        return fallback;
+    }
+};
+
+const escapeSqlString = (value: string): string =>
+    value
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "''")
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
+
+const generateDdlSql = (rows: TableRow[]): string => `-- 创建用户表 (聚簇索引结构由 PRIMARY KEY 决定)
+CREATE TABLE users (
+    id INT NOT NULL,
+    name VARCHAR(255),
+    age INT,
+    PRIMARY KEY (id)  -- 聚簇索引 (Clustered Index)
+) ENGINE=InnoDB;
+
+-- 创建辅助索引 (B+树叶子节点存储 age 和 id)
+CREATE INDEX idx_age ON users(age); -- 非聚簇索引 (Secondary Index)
+
+-- 当前数据插入语句:
+${rows.map(r => `INSERT INTO users (id, name, age) VALUES (${r.id}, '${escapeSqlString(r.name)}', ${r.age});`).join('\n')}
+`;
+
+const serializeWithLimit = (value: unknown, maxLength = MAX_CONTEXT_JSON_LENGTH): string => {
+    const compact = JSON.stringify(value, (key, val) => {
+        if (key === 'next') {
+            return val ? { id: val.id, isLeaf: val.isLeaf } : null;
+        }
+        if (key === 'parent') {
+            return undefined; // Ignore parent reference to avoid circular references
+        }
+        return val;
+    });
+    if (!compact) return '';
+    if (compact.length <= maxLength) return compact;
+    return `${compact.slice(0, maxLength)}...(已截断，原始长度 ${compact.length} 字符)`;
+};
 
 const INITIAL_DATA: TableRow[] = [
     { id: 5, name: 'Alice', age: 25 },
@@ -22,34 +98,50 @@ function App() {
     const [data, setData] = useState<TableRow[]>(INITIAL_DATA);
     const [viewMode, setViewMode] = useState<ViewMode>('clustered');
 
-    // Two trees: one for PK (ID), one for Secondary (Age)
-    const pkTree = useMemo(() => BPlusTree.fromRows(data, r => r.id, { uniqueKeys: true }), [data]);
-    const secTree = useMemo(() => BPlusTree.fromRows(data, r => r.age, { uniqueKeys: false }), [data]);
+    // Two persistent trees evolved incrementally via insert() / delete()
+    const [pkTree, setPkTree] = useState<BPlusTree>(() =>
+        BPlusTree.fromRows(INITIAL_DATA, r => r.id, { uniqueKeys: true })
+    );
+    const [secTree, setSecTree] = useState<BPlusTree>(() =>
+        BPlusTree.fromRows(INITIAL_DATA, r => r.age, { uniqueKeys: false })
+    );
+    const ddlSql = useMemo(() => generateDdlSql(data), [data]);
+
+    // Search & back-to-table I/O simulation state
+    const [queryKey, setQueryKey] = useState<string>('');
+    const [rangeMin, setRangeMin] = useState<string>('');
+    const [rangeMax, setRangeMax] = useState<string>('');
+    const [searchResult, setSearchResult] = useState<{ label: string; result: SearchResult } | null>(null);
 
     // AI State
-    const [aiConfig, setAiConfig] = useState<AIConfig>(DEFAULT_AI_CONFIG[AIProvider.GEMINI]);
+    const [aiConfig, setAiConfig] = useState<AIConfig>(() => loadSavedConfig());
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
     const [aiResponse, setAiResponse] = useState<string>('');
     const [isThinking, setIsThinking] = useState(false);
     const [toasts, setToasts] = useState<ToastItem[]>([]);
     const toastTimersRef = useRef<Map<string, number>>(new Map());
+    const abortControllerRef = useRef<AbortController | null>(null);
+    const requestIdRef = useRef(0);
 
-    // Load AI Config from LocalStorage on mount
+    const isApiKeyMissing =
+        aiConfig.provider !== AIProvider.OLLAMA && !aiConfig.apiKey?.trim();
+
     useEffect(() => {
-        const savedConfig = localStorage.getItem('innodb_viz_ai_config');
-        if (savedConfig) {
-            try {
-                setAiConfig(JSON.parse(savedConfig));
-            } catch (e) {
-                console.error("Failed to parse saved AI config");
-            }
-        }
+        return () => {
+            requestIdRef.current += 1;
+            abortControllerRef.current?.abort();
+        };
     }, []);
 
     const saveAiConfig = (newConfig: AIConfig) => {
         setAiConfig(newConfig);
-        localStorage.setItem('innodb_viz_ai_config', JSON.stringify(newConfig));
         setIsSettingsOpen(false);
+        try {
+            localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(newConfig));
+        } catch (e) {
+            console.error('Failed to save AI config:', e);
+            pushToast('配置已应用，但保存到本地存储失败（存储不可用或空间已满）。', 'error');
+        }
     };
 
     const dismissToast = useCallback((id: string) => {
@@ -94,7 +186,7 @@ function App() {
     }, []);
 
     const requireApiKeyOrPrompt = (message: string) => {
-        if (aiConfig.provider !== AIProvider.OLLAMA && (!aiConfig.apiKey || aiConfig.apiKey.trim() === '')) {
+        if (isApiKeyMissing) {
             setIsSettingsOpen(true);
             pushToast(message, 'error');
             return false;
@@ -103,60 +195,160 @@ function App() {
     };
 
     const handleAddRow = useCallback((row: TableRow): boolean => {
+        if (!Number.isFinite(row.id) || !Number.isFinite(row.age)) {
+            pushToast('ID 和 Age 必须是有限数值。', 'error');
+            return false;
+        }
         if (data.some(r => r.id === row.id)) {
             pushToast('ID 必须唯一。', 'error');
             return false;
         }
         setData(prev => (prev.some(r => r.id === row.id) ? prev : [...prev, row]));
+        setPkTree(prev => {
+            const next = prev.clone();
+            next.insert(row);
+            return next;
+        });
+        setSecTree(prev => {
+            const next = prev.clone();
+            next.insert(row);
+            return next;
+        });
+        setSearchResult(null);
         return true;
     }, [data, pushToast]);
 
     const handleDeleteRow = useCallback((id: number) => {
+        const targetRow = data.find(r => r.id === id);
+        if (!targetRow) return;
         setData(prev => prev.filter(r => r.id !== id));
-    }, []);
+        setPkTree(prev => {
+            const next = prev.clone();
+            next.delete(targetRow.id, targetRow);
+            return next;
+        });
+        setSecTree(prev => {
+            const next = prev.clone();
+            next.delete(targetRow.age, targetRow);
+            return next;
+        });
+        setSearchResult(null);
+    }, [data]);
+
+    const handleSingleSearch = (e: React.FormEvent) => {
+        e.preventDefault();
+        const keyNum = Number(queryKey);
+        if (queryKey.trim() === '' || !Number.isFinite(keyNum)) {
+            pushToast('请输入有效的有限数值作为查询键。', 'error');
+            return;
+        }
+        if (viewMode === 'secondary') {
+            const result = BPlusTree.lookupBySecondary(secTree, pkTree, keyNum);
+            setSearchResult({ label: `回表查询 age = ${keyNum}`, result });
+        } else {
+            const result = pkTree.search(keyNum);
+            setSearchResult({ label: `主键查询 id = ${keyNum}`, result });
+        }
+    };
+
+    const handleRangeSearch = (e: React.FormEvent) => {
+        e.preventDefault();
+        const minNum = Number(rangeMin);
+        const maxNum = Number(rangeMax);
+        if (
+            rangeMin.trim() === '' ||
+            rangeMax.trim() === '' ||
+            !Number.isFinite(minNum) ||
+            !Number.isFinite(maxNum)
+        ) {
+            pushToast('请输入有效的范围起止数值。', 'error');
+            return;
+        }
+        const activeTree = viewMode === 'secondary' ? secTree : pkTree;
+        const field = viewMode === 'secondary' ? 'age' : 'id';
+        const result = activeTree.rangeSearch(minNum, maxNum);
+        setSearchResult({ label: `范围扫描 ${field} ∈ [${minNum}, ${maxNum}]`, result });
+    };
+
+    const runAIRequest = async (
+        prompt: string,
+        contextData: string,
+        systemInstruction: string,
+        loadingMessage: string,
+        fallbackErrorMessage: string
+    ) => {
+        abortControllerRef.current?.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        const requestId = ++requestIdRef.current;
+
+        setIsThinking(true);
+        setAiResponse(loadingMessage);
+
+        try {
+            const service = new AIService(aiConfig);
+            const answer = await service.generateExplanation(prompt, contextData, {
+                signal: controller.signal,
+                systemInstruction,
+            });
+            if (controller.signal.aborted || requestIdRef.current !== requestId) {
+                return;
+            }
+            setAiResponse(answer);
+        } catch (e: unknown) {
+            if (
+                controller.signal.aborted ||
+                requestIdRef.current !== requestId ||
+                (e instanceof AIServiceError && e.code === 'ABORTED')
+            ) {
+                return;
+            }
+            if (e instanceof AIServiceError && e.code === 'MISSING_API_KEY') {
+                setIsSettingsOpen(true);
+                setAiResponse('请配置 API Key。');
+            } else if (e instanceof AIServiceError) {
+                setAiResponse(e.message);
+            } else {
+                setAiResponse(fallbackErrorMessage);
+            }
+        } finally {
+            if (requestIdRef.current === requestId) {
+                abortControllerRef.current = null;
+                setIsThinking(false);
+            }
+        }
+    };
 
     const handleAskAI = async () => {
         // 1. Check if Key exists locally
         if (!requireApiKeyOrPrompt('请先配置您的 API Key 以使用 AI 功能。\n您的 Key 仅存储在本地浏览器中。')) return;
 
-        setIsThinking(true);
-        setAiResponse('');
+        if (viewMode === 'ddl') {
+            await runAIRequest(
+                '请解释一下以下 CREATE TABLE、CREATE INDEX 和 INSERT 语句的含义，以及它们在 MySQL InnoDB 中是如何工作的。',
+                ddlSql,
+                DDL_SYSTEM_INSTRUCTION,
+                '',
+                '请求出错，请检查设置中的 API 配置是否正确。'
+            );
+            return;
+        }
 
         const isPrimary = viewMode === 'clustered';
         const activeTree = isPrimary ? pkTree : secTree;
+        const treeJson = serializeWithLimit(
+            activeTree.toSerializableTree(isPrimary ? 'primary' : 'secondary')
+        );
+        const contextStr = `当前查看的是: ${isPrimary ? '聚簇索引 (Clustered Index, Key=ID)' : '非聚簇索引 (Secondary Index, Key=Age)'}\nTree Structure (compact JSON):\n${treeJson}`;
+        const prompt = '请解释当前的B+树结构，指出根节点是什么，叶子节点有哪些，以及它们是如何链接的。特别说明一下这种索引类型的特点。';
 
-        try {
-            const service = new AIService(aiConfig);
-            const treeJson = JSON.stringify(activeTree.root, (key, value) => {
-                if (key === 'next') {
-                    return value ? { id: value.id, isLeaf: value.isLeaf } : null;
-                }
-                if (key === 'parent') {
-                    return undefined; // Ignore parent reference to avoid circular references
-                }
-                return value;
-            }, 2);
-
-            const contextStr = viewMode === 'ddl'
-                ? "当前用户正在查看 DDL 语句页面。"
-                : `当前查看的是: ${isPrimary ? '聚簇索引 (Clustered Index, Key=ID)' : '非聚簇索引 (Secondary Index, Key=Age)'}\nTree Structure:\n${treeJson}`;
-
-            const prompt = viewMode === 'ddl'
-                ? "请解释一下页面上展示的 CREATE TABLE 和 CREATE INDEX 语句的含义，以及它们在 MySQL InnoDB 中是如何工作的。"
-                : "请解释当前的B+树结构，指出根节点是什么，叶子节点有哪些，以及它们是如何链接的。特别说明一下这种索引类型的特点。";
-
-            const answer = await service.generateExplanation(prompt, contextStr);
-            setAiResponse(answer);
-        } catch (e: any) {
-            if (e.message === "MISSING_API_KEY") {
-                setIsSettingsOpen(true);
-                setAiResponse("请配置 API Key。");
-            } else {
-                setAiResponse("请求出错，请检查设置中的 API Key 配置是否正确。");
-            }
-        } finally {
-            setIsThinking(false);
-        }
+        await runAIRequest(
+            prompt,
+            contextStr,
+            isPrimary ? CLUSTERED_SYSTEM_INSTRUCTION : SECONDARY_SYSTEM_INSTRUCTION,
+            '',
+            '请求出错，请检查设置中的 API 配置是否正确。'
+        );
     };
 
     const handleNodeClick = async (nodeAttrs: any) => {
@@ -164,15 +356,22 @@ function App() {
             // 1. Check if Key exists locally
             if (!requireApiKeyOrPrompt('请先配置您的 API Key 以使用 AI 功能。')) return;
 
-            setIsThinking(true);
-            setAiResponse("正在分析选中的叶子节点数据...");
-
-            try {
-                const service = new AIService(aiConfig);
-                const nodeDataStr = JSON.stringify(nodeAttrs, null, 2);
-                const isPrimary = nodeAttrs.indexType === 'primary';
-
-                const prompt = `
+            const isPrimary = nodeAttrs.indexType === 'primary';
+            const sanitizedNodeAttrs = isPrimary
+                ? nodeAttrs
+                : {
+                      ...nodeAttrs,
+                      data: Array.isArray(nodeAttrs.data)
+                          ? nodeAttrs.data.map((bucket: any[], bucketIdx: number) =>
+                                bucket.map((r: any) => ({
+                                    key: nodeAttrs.keys?.[bucketIdx] ?? r.age,
+                                    pk: r.id,
+                                }))
+                            )
+                          : nodeAttrs.data,
+                  };
+            const nodeDataStr = serializeWithLimit(sanitizedNodeAttrs);
+            const prompt = `
               用户点击了 ${isPrimary ? '聚簇索引 (Primary Key)' : '非聚簇索引 (Secondary Index)'} 的一个叶子节点。
               数据: ${nodeAttrs.keys.join(', ')}
               
@@ -182,18 +381,13 @@ function App() {
               3. 这种结构对查询性能的影响。
             `;
 
-                const answer = await service.generateExplanation(prompt, `选中的叶子节点详情:\n${nodeDataStr}`);
-                setAiResponse(answer);
-            } catch (e: any) {
-                if (e.message === "MISSING_API_KEY") {
-                    setIsSettingsOpen(true);
-                    setAiResponse("请配置 API Key。");
-                } else {
-                    setAiResponse("无法分析该节点。请检查 API 配置。");
-                }
-            } finally {
-                setIsThinking(false);
-            }
+            await runAIRequest(
+                prompt,
+                `选中的叶子节点详情:\n${nodeDataStr}`,
+                isPrimary ? CLUSTERED_SYSTEM_INSTRUCTION : SECONDARY_SYSTEM_INSTRUCTION,
+                '正在分析选中的叶子节点数据...',
+                '无法分析该节点。请检查 API 配置。'
+            );
         }
     };
 
@@ -244,7 +438,7 @@ function App() {
                     </div>
                     <button
                         onClick={() => setIsSettingsOpen(true)}
-                        className={`p-2 rounded-lg transition-all ${(!aiConfig.apiKey && aiConfig.provider !== 'OLLAMA') ? 'text-red-500 bg-red-50 animate-pulse' : 'text-gray-500 hover:text-indigo-600 hover:bg-indigo-50'}`}
+                        className={`p-2 rounded-lg transition-all ${isApiKeyMissing ? 'text-red-500 bg-red-50 animate-pulse' : 'text-gray-500 hover:text-indigo-600 hover:bg-indigo-50'}`}
                         title="AI 设置"
                     >
                         <Settings className="w-5 h-5" />
@@ -289,7 +483,7 @@ function App() {
                             )}
                             {isThinking ? "思考中..." : "开始分析"}
                         </button>
-                        {(!aiConfig.apiKey && aiConfig.provider !== 'OLLAMA') && (
+                        {isApiKeyMissing && (
                             <p className="text-[10px] text-center mt-2 text-red-200 bg-red-900/20 py-1 rounded">
                                 * 请点击右上角设置 API Key
                             </p>
@@ -333,24 +527,112 @@ function App() {
                                 <span className="ml-4 text-xs font-mono text-gray-400">schema.sql</span>
                             </div>
                             <div className="p-6 bg-[#1e1e1e] text-gray-300 font-mono text-sm overflow-auto">
-                                <pre>{`-- 创建用户表 (聚簇索引结构由 PRIMARY KEY 决定)
-CREATE TABLE users (
-    id INT NOT NULL,
-    name VARCHAR(255),
-    age INT,
-    PRIMARY KEY (id)  -- 聚簇索引 (Clustered Index)
-) ENGINE=InnoDB;
-
--- 创建辅助索引 (B+树叶子节点存储 age 和 id)
-CREATE INDEX idx_age ON users(age); -- 非聚簇索引 (Secondary Index)
-
--- 当前数据插入语句:
-${data.map(r => `INSERT INTO users (id, name, age) VALUES (${r.id}, '${r.name}', ${r.age});`).join('\n')}
-`}</pre>
+                                <pre>{ddlSql}</pre>
                             </div>
                         </div>
                     ) : (
                         <>
+                            {/* Query / Back-to-Table I/O Simulation Bar */}
+                            <div className="mb-4 bg-white rounded-xl border border-gray-200 shadow-sm p-3 flex flex-col gap-2.5">
+                                <div className="flex flex-wrap items-center gap-3">
+                                    <form onSubmit={handleSingleSearch} className="flex items-center gap-2">
+                                        <input
+                                            type="number"
+                                            value={queryKey}
+                                            onChange={e => setQueryKey(e.target.value)}
+                                            placeholder={viewMode === 'secondary' ? 'Age 精确值' : 'ID 精确值'}
+                                            className="w-28 rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:ring-2 focus:ring-indigo-500 outline-none"
+                                        />
+                                        <button
+                                            type="submit"
+                                            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
+                                        >
+                                            {viewMode === 'secondary' ? (
+                                                <ArrowRightLeft className="w-3.5 h-3.5" />
+                                            ) : (
+                                                <Search className="w-3.5 h-3.5" />
+                                            )}
+                                            {viewMode === 'secondary' ? '查询 / 回表 I/O 模拟' : '主键查询模拟'}
+                                        </button>
+                                    </form>
+
+                                    <span className="text-gray-200 hidden sm:inline">|</span>
+
+                                    <form onSubmit={handleRangeSearch} className="flex items-center gap-2">
+                                        <input
+                                            type="number"
+                                            value={rangeMin}
+                                            onChange={e => setRangeMin(e.target.value)}
+                                            placeholder="Min"
+                                            className="w-20 rounded-lg border border-gray-300 px-2 py-1.5 text-xs focus:ring-2 focus:ring-emerald-500 outline-none"
+                                        />
+                                        <span className="text-xs text-gray-400">~</span>
+                                        <input
+                                            type="number"
+                                            value={rangeMax}
+                                            onChange={e => setRangeMax(e.target.value)}
+                                            placeholder="Max"
+                                            className="w-20 rounded-lg border border-gray-300 px-2 py-1.5 text-xs focus:ring-2 focus:ring-emerald-500 outline-none"
+                                        />
+                                        <button
+                                            type="submit"
+                                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
+                                        >
+                                            <Search className="w-3.5 h-3.5" />
+                                            范围扫描
+                                        </button>
+                                    </form>
+
+                                    {searchResult && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setSearchResult(null)}
+                                            className="ml-auto p-1 text-gray-400 hover:text-gray-600 rounded hover:bg-gray-100"
+                                            title="清除查询结果"
+                                        >
+                                            <X className="w-4 h-4" />
+                                        </button>
+                                    )}
+                                </div>
+
+                                {searchResult && (
+                                    <div className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-gray-700 flex flex-col gap-1.5">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className="font-semibold text-gray-900">{searchResult.label}</span>
+                                            <span className={`px-2 py-0.5 rounded font-medium ${searchResult.result.found ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-200 text-gray-600'}`}>
+                                                {searchResult.result.found ? `命中 ${searchResult.result.rows.length} 条` : '未命中'}
+                                            </span>
+                                            <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-mono">
+                                                逻辑读: {searchResult.result.pageIOs} 页
+                                            </span>
+                                            {searchResult.result.backToTableIOs > 0 && (
+                                                <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 font-mono">
+                                                    回表读: {searchResult.result.backToTableIOs} 页
+                                                </span>
+                                            )}
+                                            <span className="text-gray-500 font-mono truncate max-w-full">
+                                                路径: {searchResult.result.visitedNodeIds.join(' → ') || '-'}
+                                            </span>
+                                        </div>
+                                        {searchResult.result.rows.length > 0 && (
+                                            <div className="text-gray-600 font-mono truncate">
+                                                结果: {searchResult.result.rows.map(r => `{id:${r.id}, name:${r.name}, age:${r.age}}`).join(', ')}
+                                            </div>
+                                        )}
+                                        <details className="text-[11px] text-gray-500">
+                                            <summary className="cursor-pointer hover:text-indigo-600 select-none">
+                                                查看 I/O 步骤明细（{searchResult.result.steps.length} 步）
+                                            </summary>
+                                            <ol className="mt-1 pl-4 list-decimal space-y-0.5 font-mono max-h-28 overflow-y-auto">
+                                                {searchResult.result.steps.map((step, idx) => (
+                                                    <li key={idx}>{step}</li>
+                                                ))}
+                                            </ol>
+                                        </details>
+                                    </div>
+                                )}
+                            </div>
+
                             <div className="flex-1 min-h-[400px] lg:min-h-0">
                                 <TreeVisualizer
                                     key={viewMode}
