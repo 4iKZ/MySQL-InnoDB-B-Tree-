@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   *,
@@ -10,9 +11,23 @@
     border-color: var(--color-gray-200, currentcolor);
   }
 
+  html.dark *,
+  html.dark ::after,
+  html.dark ::before,
+  html.dark ::backdrop,
+  html.dark ::file-selector-button {
+    border-color: var(--color-slate-700, currentcolor);
+  }
+
   body {
     background-color: #f8fafc;
+    color: #1e293b;
     font-family: 'Segoe UI', system-ui, sans-serif;
+  }
+
+  html.dark body {
+    background-color: #020617;
+    color: #e2e8f0;
   }
 }
 
@@ -24,6 +39,18 @@
   to {
     opacity: 1;
     transform: scale(1);
+  }
+}
+
+@keyframes pulseHighlight {
+  0%,
+  100% {
+    stroke-opacity: 0.95;
+    stroke-width: 3px;
+  }
+  50% {
+    stroke-opacity: 0.35;
+    stroke-width: 7px;
   }
 }
 
@@ -41,4 +68,14 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
+}
+
+html.dark ::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
 }

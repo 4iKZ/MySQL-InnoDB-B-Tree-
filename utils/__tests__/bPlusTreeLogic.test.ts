@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { BPlusTree } from '../bPlusTreeLogic';
+import { PRESET_SCENARIOS } from '../presets';
 import { BPlusTreeNode, TableRow } from '../../types';
 
 interface CompositeEntry {
@@ -706,6 +707,274 @@ describe('BPlusTree 核心算法与 InnoDB 建模', () => {
 
         assertTreeInvariants(tree, Array.from(rowMap.values()));
       }
+    });
+  });
+
+  describe('变更事件追踪 (insertWithEvents / deleteWithEvents)', () => {
+    function collectAllNodeIds(node: BPlusTreeNode): Set<string> {
+      const ids = new Set<string>([node.id]);
+      if (!node.isLeaf) {
+        for (const child of node.children) {
+          for (const id of collectAllNodeIds(child)) {
+            ids.add(id);
+          }
+        }
+      }
+      return ids;
+    }
+
+    it('insertWithEvents 准确追踪 insert 与 split（含叶子与内部节点分裂）且节点 ID 合法', () => {
+      const tree = new BPlusTree(r => r.id, { uniqueKeys: true, order: 4 });
+      const sawSplitKeys: number[] = [];
+      let splitCount = 0;
+
+      for (const id of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+        const res = tree.insertWithEvents({ id, name: `U${id}`, age: 20 + id });
+        expect(res.mutated).toBe(true);
+        expect(res.events.some(e => e.kind === 'insert' && e.keys.includes(id))).toBe(true);
+
+        const liveIds = collectAllNodeIds(tree.root);
+        for (const ev of res.events) {
+          expect(ev.nodeIds.length).toBeGreaterThan(0);
+          expect(ev.summary.length).toBeGreaterThan(0);
+          for (const nid of ev.nodeIds) {
+            expect(nid).toMatch(/^node_\d+$/);
+          }
+          if (ev.kind === 'split') {
+            splitCount++;
+            expect(ev.nodeIds.length).toBe(2);
+            expect(liveIds.has(ev.nodeIds[0])).toBe(true);
+            expect(liveIds.has(ev.nodeIds[1])).toBe(true);
+            sawSplitKeys.push(...ev.keys);
+          }
+        }
+      }
+
+      expect(splitCount).toBeGreaterThanOrEqual(4); // 含内部节点分裂形成 3 层树
+      expect(sawSplitKeys.length).toBe(splitCount);
+      expect(tree.getStats().height).toBe(3);
+    });
+
+    it('deleteWithEvents 准确追踪 delete / borrow / merge 及未命中返回 mutated=false', () => {
+      const rows = makeRows([1, 2, 3, 4, 5]);
+      const tree = BPlusTree.fromRows(rows, r => r.id, { uniqueKeys: true, order: 4 });
+
+      const miss = tree.deleteWithEvents(999);
+      expect(miss).toEqual({ mutated: false, events: [] });
+
+      // Borrow from left: leaves [1,2], [3,4,5] -> delete 3, 4, 5
+      tree.deleteWithEvents(3);
+      tree.deleteWithEvents(4);
+      const borrowLeftRes = tree.deleteWithEvents(5);
+      expect(borrowLeftRes.mutated).toBe(true);
+      const borrowEvent = borrowLeftRes.events.find(e => e.kind === 'borrow');
+      expect(borrowEvent).toBeDefined();
+      expect(borrowEvent!.nodeIds.length).toBe(2);
+      const liveAfterBorrow = collectAllNodeIds(tree.root);
+      for (const nid of borrowEvent!.nodeIds) {
+        expect(liveAfterBorrow.has(nid)).toBe(true);
+      }
+
+      // Merge: build fresh [1,2,3,4], delete 1 -> [2], delete 3 -> [4], delete 4 -> mergeWithLeft
+      const mergeTree = BPlusTree.fromRows(makeRows([1, 2, 3, 4]), r => r.id, {
+        uniqueKeys: true,
+        order: 4,
+      });
+      mergeTree.deleteWithEvents(1);
+      mergeTree.deleteWithEvents(3);
+      const mergeRes = mergeTree.deleteWithEvents(4);
+      expect(mergeRes.mutated).toBe(true);
+      const mergeEvent = mergeRes.events.find(e => e.kind === 'merge');
+      expect(mergeEvent).toBeDefined();
+      expect(mergeEvent!.nodeIds.length).toBe(1);
+      expect(collectAllNodeIds(mergeTree.root).has(mergeEvent!.nodeIds[0])).toBe(true);
+      expect(mergeEvent!.keys.length).toBe(1);
+    });
+  });
+
+  describe('树统计信息 (getStats)', () => {
+    it('空树与多层树均精确计算所有统计字段', () => {
+      const empty = new BPlusTree(r => r.id, { order: 4 });
+      expect(empty.getStats()).toEqual({
+        order: 4,
+        height: 1,
+        totalPages: 1,
+        leafPages: 1,
+        internalPages: 0,
+        totalKeys: 0,
+        avgFillFactor: 0,
+      });
+
+      const rows = makeRows(Array.from({ length: 10 }, (_, i) => (i + 1) * 10));
+      const tree = BPlusTree.fromRows(rows, r => r.id, { uniqueKeys: true, order: 4 });
+      const stats = tree.getStats();
+      const leaves = collectLeavesDFS(tree.root);
+
+      expect(stats.order).toBe(4);
+      expect(stats.height).toBe(3);
+      expect(stats.leafPages).toBe(leaves.length);
+      expect(stats.internalPages).toBeGreaterThan(0);
+      expect(stats.totalPages).toBe(stats.leafPages + stats.internalPages);
+      expect(stats.totalKeys).toBe(rows.length + collectInternalKeys(tree.root).length);
+      expect(stats.avgFillFactor).toBeCloseTo(
+        stats.totalKeys / (stats.totalPages * (stats.order - 1)),
+        6
+      );
+      expect(stats.avgFillFactor).toBeGreaterThan(0);
+      expect(stats.avgFillFactor).toBeLessThanOrEqual(1);
+    });
+  });
+
+  describe('查询追踪与覆盖索引标记 (traceSteps / coveringIndexEligible)', () => {
+    it('聚簇索引 search 与 rangeSearch 标记 primary 与 coveringIndexEligible=false', () => {
+      const rows = makeRows([10, 20, 30, 40, 50, 60, 70, 80]);
+      const pkTree = BPlusTree.fromRows(rows, r => r.id, { uniqueKeys: true });
+
+      const hit = pkTree.search(50);
+      expect(hit.coveringIndexEligible).toBe(false);
+      expect(hit.primaryVisitedNodeIds).toEqual(hit.visitedNodeIds);
+      expect(hit.secondaryVisitedNodeIds).toEqual([]);
+      expect(hit.traceSteps).toBeDefined();
+      expect(hit.traceSteps!.length).toBe(hit.visitedNodeIds.length);
+      expect(hit.traceSteps!.every(s => s.tree === 'primary')).toBe(true);
+      expect(hit.traceSteps![hit.traceSteps!.length - 1].matchedKeys).toEqual([50]);
+
+      const range = pkTree.rangeSearch(20, 50);
+      expect(range.coveringIndexEligible).toBe(false);
+      expect(range.primaryVisitedNodeIds).toEqual(range.visitedNodeIds);
+      expect(range.secondaryVisitedNodeIds).toEqual([]);
+      expect(range.traceSteps!.every(s => s.tree === 'primary')).toBe(true);
+      const matched = range.traceSteps!.flatMap(s => s.matchedKeys ?? []);
+      expect(matched).toEqual([20, 30, 40, 50]);
+
+      const invalidRange = pkTree.rangeSearch(50, 20);
+      expect(invalidRange.primaryVisitedNodeIds).toEqual([]);
+      expect(invalidRange.secondaryVisitedNodeIds).toEqual([]);
+      expect(invalidRange.traceSteps).toEqual([]);
+      expect(invalidRange.coveringIndexEligible).toBe(false);
+    });
+
+    it('二级索引 search / rangeSearch 与 lookupBySecondary 正确区分 secondary/primary 与回表步骤', () => {
+      const rows: TableRow[] = [
+        { id: 1, name: 'A', age: 20 },
+        { id: 2, name: 'B', age: 25 },
+        { id: 3, name: 'C', age: 30 },
+        { id: 4, name: 'D', age: 25 },
+        { id: 5, name: 'E', age: 25 },
+        { id: 6, name: 'F', age: 25 },
+        { id: 7, name: 'G', age: 40 },
+        { id: 8, name: 'H', age: 25 },
+      ];
+      const pkTree = BPlusTree.fromRows(rows, r => r.id, { uniqueKeys: true });
+      const secTree = BPlusTree.fromRows(rows, r => r.age, { uniqueKeys: false });
+
+      const secHit = secTree.search(25);
+      expect(secHit.coveringIndexEligible).toBe(true);
+      expect(secHit.primaryVisitedNodeIds).toEqual([]);
+      expect(secHit.secondaryVisitedNodeIds).toEqual(secHit.visitedNodeIds);
+      expect(secHit.traceSteps!.every(s => s.tree === 'secondary')).toBe(true);
+      expect(secHit.traceSteps!.flatMap(s => s.matchedKeys ?? [])).toEqual([25, 25, 25, 25, 25]);
+
+      const secRange = secTree.rangeSearch(20, 30);
+      expect(secRange.coveringIndexEligible).toBe(true);
+      expect(secRange.primaryVisitedNodeIds).toEqual([]);
+      expect(secRange.secondaryVisitedNodeIds).toEqual(secRange.visitedNodeIds);
+      expect(secRange.traceSteps!.every(s => s.tree === 'secondary')).toBe(true);
+
+      const lookup = BPlusTree.lookupBySecondary(secTree, pkTree, 25);
+      expect(lookup.coveringIndexEligible).toBe(true);
+      expect(lookup.secondaryVisitedNodeIds).toEqual(secHit.visitedNodeIds);
+      expect(lookup.primaryVisitedNodeIds!.length).toBe(lookup.backToTableIOs);
+      expect(lookup.visitedNodeIds).toEqual([
+        ...lookup.secondaryVisitedNodeIds!,
+        ...lookup.primaryVisitedNodeIds!,
+      ]);
+
+      const secSteps = lookup.traceSteps!.filter(s => s.tree === 'secondary');
+      const backSteps = lookup.traceSteps!.filter(s => s.tree === 'primary');
+      expect(secSteps.length).toBe(secHit.traceSteps!.length);
+      expect(backSteps.length).toBe(lookup.backToTableIOs);
+      expect(backSteps.every(s => s.isBackToTable === true)).toBe(true);
+
+      const miss = BPlusTree.lookupBySecondary(secTree, pkTree, 99);
+      expect(miss.coveringIndexEligible).toBe(true);
+      expect(miss.primaryVisitedNodeIds).toEqual([]);
+      expect(miss.secondaryVisitedNodeIds!.length).toBe(miss.pageIOs);
+      expect(miss.traceSteps!.every(s => s.tree === 'secondary' && !s.isBackToTable)).toBe(true);
+    });
+  });
+
+  describe('教学预设场景 (PRESET_SCENARIOS)', () => {
+    it('包含 3 个约定预设且结构合法', () => {
+      expect(PRESET_SCENARIOS.map(p => p.id)).toEqual([
+        'sequential-15',
+        'duplicate-age-split',
+        'three-level-merge',
+      ]);
+
+      const seq = PRESET_SCENARIOS.find(p => p.id === 'sequential-15')!;
+      expect(seq.rows.length).toBe(15);
+      expect(seq.recommendedOrder).toBe(4);
+      expect(seq.recommendedView).toBe('clustered');
+      expect(seq.rows.map(r => r.id)).toEqual(Array.from({ length: 15 }, (_, i) => i + 1));
+
+      const seqTree = BPlusTree.fromRows(seq.rows, r => r.id, { uniqueKeys: true, order: 4 });
+      assertTreeInvariants(seqTree, seq.rows);
+    });
+
+    it('duplicate-age-split 在二级索引中真实触发页分裂并保持复合键有序', () => {
+      const preset = PRESET_SCENARIOS.find(p => p.id === 'duplicate-age-split')!;
+      expect(preset.rows.length).toBe(12);
+      expect(preset.rows.filter(r => r.age === 25).length).toBeGreaterThanOrEqual(8);
+      expect(preset.recommendedView).toBe('secondary');
+
+      const secTree = new BPlusTree(r => r.age, { uniqueKeys: false, order: 4 });
+      let splitCount = 0;
+      for (const row of preset.rows) {
+        const res = secTree.insertWithEvents(row);
+        splitCount += res.events.filter(e => e.kind === 'split').length;
+      }
+      expect(splitCount).toBeGreaterThanOrEqual(3);
+      assertTreeInvariants(secTree, preset.rows);
+
+      const expectedIds = preset.rows
+        .filter(r => r.age === 25)
+        .map(r => r.id)
+        .sort((a, b) => a - b);
+      expect(secTree.search(25).rows.map(r => r.id)).toEqual(expectedIds);
+    });
+
+    it('three-level-merge 构建 3 层树且删除 hint 提示的 ID 真实触发 borrow 或 merge', () => {
+      const preset = PRESET_SCENARIOS.find(p => p.id === 'three-level-merge')!;
+      expect(preset.hint).toBeTruthy();
+
+      const tree = BPlusTree.fromRows(preset.rows, r => r.id, { uniqueKeys: true, order: 4 });
+      expect(tree.getStats().height).toBeGreaterThanOrEqual(3);
+      assertTreeInvariants(tree, preset.rows);
+
+      // Extract IDs explicitly mentioned in hint (id=10, id=20, id=30, id=40, id=50)
+      const hintedIds = Array.from(preset.hint!.matchAll(/id=(\d+)/g)).map(m => Number(m[1]));
+      expect(hintedIds).toEqual([10, 20, 30, 40, 50]);
+
+      // 10, 20 -> leaf borrow from right sibling
+      const demoTree = tree.clone();
+      const ev10 = demoTree.deleteWithEvents(10).events;
+      const ev20 = demoTree.deleteWithEvents(20).events;
+      expect([...ev10, ...ev20].some(e => e.kind === 'borrow')).toBe(true);
+
+      // 30 -> leaf merge
+      const ev30 = demoTree.deleteWithEvents(30).events;
+      expect(ev30.some(e => e.kind === 'merge')).toBe(true);
+
+      // 40 -> leaf borrow, 50 -> leaf merge + internal node borrow
+      const ev40 = demoTree.deleteWithEvents(40).events;
+      expect(ev40.some(e => e.kind === 'borrow')).toBe(true);
+      const ev50 = demoTree.deleteWithEvents(50).events;
+      expect(ev50.some(e => e.kind === 'merge')).toBe(true);
+      expect(ev50.some(e => e.kind === 'borrow' && e.summary.includes('内部页'))).toBe(true);
+
+      const remaining = preset.rows.filter(r => !hintedIds.includes(r.id));
+      assertTreeInvariants(demoTree, remaining);
     });
   });
 });

@@ -25,8 +25,8 @@ const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
           key={t.id}
           className={`pointer-events-auto rounded-lg border shadow-lg px-3 py-2 text-sm flex items-start gap-3 ${
             t.variant === 'error'
-              ? 'bg-red-50 border-red-200 text-red-800'
-              : 'bg-slate-50 border-slate-200 text-slate-800'
+              ? 'bg-red-50 border-red-200 text-red-800 dark:bg-red-950/90 dark:border-red-800 dark:text-red-200'
+              : 'bg-slate-50 border-slate-200 text-slate-800 dark:bg-slate-800/95 dark:border-slate-700 dark:text-slate-100'
           }`}
           role={t.variant === 'error' ? 'alert' : 'status'}
           aria-live={t.variant === 'error' ? 'assertive' : 'polite'}
@@ -35,7 +35,7 @@ const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
           <button
             type="button"
             onClick={() => onDismiss(t.id)}
-            className="text-xs px-2 py-1 rounded hover:bg-black/5"
+            className="text-xs px-2 py-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
             aria-label="关闭提示"
           >
             关闭
