@@ -61,7 +61,7 @@ export const DEFAULT_AI_CONFIG: Record<AIProvider, AIConfig> = {
     provider: AIProvider.GEMINI,
     apiKey: '',
     baseUrl: '',
-    model: 'gemini-3-flash-preview',
+    model: 'gemini-2.5-flash',
   },
   [AIProvider.SILICONFLOW]: {
     provider: AIProvider.SILICONFLOW,
