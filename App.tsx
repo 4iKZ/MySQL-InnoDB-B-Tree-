@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { BPlusTree } from './utils/bPlusTreeLogic';
-import { TableRow, AIConfig, DEFAULT_AI_CONFIG, AIProvider } from './types';
+import { TableRow, AIConfig, DEFAULT_AI_CONFIG, AIProvider, SearchResult } from './types';
 import TreeVisualizer from './components/TreeVisualizer';
 import DataTable from './components/DataTable';
 import SettingsModal from './components/SettingsModal';
 import Toast, { ToastItem, ToastVariant } from './components/Toast';
 import { AIService, AIServiceError } from './services/aiService';
-import { Bot, Settings, Info, Sparkles, MousePointerClick, Layers, FileCode, Database } from 'lucide-react';
+import { Bot, Settings, Info, Sparkles, MousePointerClick, Layers, FileCode, Database, Search, ArrowRightLeft, X } from 'lucide-react';
 
 const AI_CONFIG_STORAGE_KEY = 'innodb_viz_ai_config';
 const MAX_CONTEXT_JSON_LENGTH = 12_000;
@@ -96,10 +96,20 @@ function App() {
     const [data, setData] = useState<TableRow[]>(INITIAL_DATA);
     const [viewMode, setViewMode] = useState<ViewMode>('clustered');
 
-    // Two trees: one for PK (ID), one for Secondary (Age)
-    const pkTree = useMemo(() => BPlusTree.fromRows(data, r => r.id, { uniqueKeys: true }), [data]);
-    const secTree = useMemo(() => BPlusTree.fromRows(data, r => r.age, { uniqueKeys: false }), [data]);
+    // Two persistent trees evolved incrementally via insert() / delete()
+    const [pkTree, setPkTree] = useState<BPlusTree>(() =>
+        BPlusTree.fromRows(INITIAL_DATA, r => r.id, { uniqueKeys: true })
+    );
+    const [secTree, setSecTree] = useState<BPlusTree>(() =>
+        BPlusTree.fromRows(INITIAL_DATA, r => r.age, { uniqueKeys: false })
+    );
     const ddlSql = useMemo(() => generateDdlSql(data), [data]);
+
+    // Search & back-to-table I/O simulation state
+    const [queryKey, setQueryKey] = useState<string>('');
+    const [rangeMin, setRangeMin] = useState<string>('');
+    const [rangeMax, setRangeMax] = useState<string>('');
+    const [searchResult, setSearchResult] = useState<{ label: string; result: SearchResult } | null>(null);
 
     // AI State
     const [aiConfig, setAiConfig] = useState<AIConfig>(() => loadSavedConfig());
@@ -153,19 +163,78 @@ function App() {
     };
 
     const handleAddRow = (row: TableRow) => {
+        if (!Number.isFinite(row.id) || !Number.isFinite(row.age)) {
+            pushToast('ID 和 Age 必须是有限数值。', 'error');
+            return;
+        }
         if (data.some(r => r.id === row.id)) {
             pushToast('ID 必须唯一。', 'error');
             return;
         }
-        // Simple check for unique age to keep visualization clean
-        if (data.some(r => r.age === row.age)) {
-            // Logic to handle duplicate ages if needed
-        }
-        setData([...data, row]);
+        setData(prev => [...prev, row]);
+        setPkTree(prev => {
+            const next = prev.clone();
+            next.insert(row);
+            return next;
+        });
+        setSecTree(prev => {
+            const next = prev.clone();
+            next.insert(row);
+            return next;
+        });
+        setSearchResult(null);
     };
 
     const handleDeleteRow = (id: number) => {
-        setData(data.filter(r => r.id !== id));
+        const targetRow = data.find(r => r.id === id);
+        if (!targetRow) return;
+        setData(prev => prev.filter(r => r.id !== id));
+        setPkTree(prev => {
+            const next = prev.clone();
+            next.delete(targetRow.id, targetRow);
+            return next;
+        });
+        setSecTree(prev => {
+            const next = prev.clone();
+            next.delete(targetRow.age, targetRow);
+            return next;
+        });
+        setSearchResult(null);
+    };
+
+    const handleSingleSearch = (e: React.FormEvent) => {
+        e.preventDefault();
+        const keyNum = Number(queryKey);
+        if (queryKey.trim() === '' || !Number.isFinite(keyNum)) {
+            pushToast('请输入有效的有限数值作为查询键。', 'error');
+            return;
+        }
+        if (viewMode === 'secondary') {
+            const result = BPlusTree.lookupBySecondary(secTree, pkTree, keyNum);
+            setSearchResult({ label: `回表查询 age = ${keyNum}`, result });
+        } else {
+            const result = pkTree.search(keyNum);
+            setSearchResult({ label: `主键查询 id = ${keyNum}`, result });
+        }
+    };
+
+    const handleRangeSearch = (e: React.FormEvent) => {
+        e.preventDefault();
+        const minNum = Number(rangeMin);
+        const maxNum = Number(rangeMax);
+        if (
+            rangeMin.trim() === '' ||
+            rangeMax.trim() === '' ||
+            !Number.isFinite(minNum) ||
+            !Number.isFinite(maxNum)
+        ) {
+            pushToast('请输入有效的范围起止数值。', 'error');
+            return;
+        }
+        const activeTree = viewMode === 'secondary' ? secTree : pkTree;
+        const field = viewMode === 'secondary' ? 'age' : 'id';
+        const result = activeTree.rangeSearch(minNum, maxNum);
+        setSearchResult({ label: `范围扫描 ${field} ∈ [${minNum}, ${maxNum}]`, result });
     };
 
     const runAIRequest = async (
@@ -234,7 +303,9 @@ function App() {
 
         const isPrimary = viewMode === 'clustered';
         const activeTree = isPrimary ? pkTree : secTree;
-        const treeJson = serializeWithLimit(activeTree.root);
+        const treeJson = serializeWithLimit(
+            activeTree.toSerializableTree(isPrimary ? 'primary' : 'secondary')
+        );
         const contextStr = `当前查看的是: ${isPrimary ? '聚簇索引 (Clustered Index, Key=ID)' : '非聚簇索引 (Secondary Index, Key=Age)'}\nTree Structure (compact JSON):\n${treeJson}`;
         const prompt = '请解释当前的B+树结构，指出根节点是什么，叶子节点有哪些，以及它们是如何链接的。特别说明一下这种索引类型的特点。';
 
@@ -252,8 +323,21 @@ function App() {
             // 1. Check if Key exists locally
             if (!requireApiKeyOrPrompt('请先配置您的 API Key 以使用 AI 功能。')) return;
 
-            const nodeDataStr = serializeWithLimit(nodeAttrs);
             const isPrimary = nodeAttrs.indexType === 'primary';
+            const sanitizedNodeAttrs = isPrimary
+                ? nodeAttrs
+                : {
+                      ...nodeAttrs,
+                      data: Array.isArray(nodeAttrs.data)
+                          ? nodeAttrs.data.map((bucket: any[], bucketIdx: number) =>
+                                bucket.map((r: any) => ({
+                                    key: nodeAttrs.keys?.[bucketIdx] ?? r.age,
+                                    pk: r.id,
+                                }))
+                            )
+                          : nodeAttrs.data,
+                  };
+            const nodeDataStr = serializeWithLimit(sanitizedNodeAttrs);
             const prompt = `
               用户点击了 ${isPrimary ? '聚簇索引 (Primary Key)' : '非聚簇索引 (Secondary Index)'} 的一个叶子节点。
               数据: ${nodeAttrs.keys.join(', ')}
@@ -413,6 +497,107 @@ function App() {
                         </div>
                     ) : (
                         <>
+                            {/* Query / Back-to-Table I/O Simulation Bar */}
+                            <div className="mb-4 bg-white rounded-xl border border-gray-200 shadow-sm p-3 flex flex-col gap-2.5">
+                                <div className="flex flex-wrap items-center gap-3">
+                                    <form onSubmit={handleSingleSearch} className="flex items-center gap-2">
+                                        <input
+                                            type="number"
+                                            value={queryKey}
+                                            onChange={e => setQueryKey(e.target.value)}
+                                            placeholder={viewMode === 'secondary' ? 'Age 精确值' : 'ID 精确值'}
+                                            className="w-28 rounded-lg border border-gray-300 px-2.5 py-1.5 text-xs focus:ring-2 focus:ring-indigo-500 outline-none"
+                                        />
+                                        <button
+                                            type="submit"
+                                            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
+                                        >
+                                            {viewMode === 'secondary' ? (
+                                                <ArrowRightLeft className="w-3.5 h-3.5" />
+                                            ) : (
+                                                <Search className="w-3.5 h-3.5" />
+                                            )}
+                                            {viewMode === 'secondary' ? '查询 / 回表 I/O 模拟' : '主键查询模拟'}
+                                        </button>
+                                    </form>
+
+                                    <span className="text-gray-200 hidden sm:inline">|</span>
+
+                                    <form onSubmit={handleRangeSearch} className="flex items-center gap-2">
+                                        <input
+                                            type="number"
+                                            value={rangeMin}
+                                            onChange={e => setRangeMin(e.target.value)}
+                                            placeholder="Min"
+                                            className="w-20 rounded-lg border border-gray-300 px-2 py-1.5 text-xs focus:ring-2 focus:ring-emerald-500 outline-none"
+                                        />
+                                        <span className="text-xs text-gray-400">~</span>
+                                        <input
+                                            type="number"
+                                            value={rangeMax}
+                                            onChange={e => setRangeMax(e.target.value)}
+                                            placeholder="Max"
+                                            className="w-20 rounded-lg border border-gray-300 px-2 py-1.5 text-xs focus:ring-2 focus:ring-emerald-500 outline-none"
+                                        />
+                                        <button
+                                            type="submit"
+                                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
+                                        >
+                                            <Search className="w-3.5 h-3.5" />
+                                            范围扫描
+                                        </button>
+                                    </form>
+
+                                    {searchResult && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setSearchResult(null)}
+                                            className="ml-auto p-1 text-gray-400 hover:text-gray-600 rounded hover:bg-gray-100"
+                                            title="清除查询结果"
+                                        >
+                                            <X className="w-4 h-4" />
+                                        </button>
+                                    )}
+                                </div>
+
+                                {searchResult && (
+                                    <div className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-gray-700 flex flex-col gap-1.5">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className="font-semibold text-gray-900">{searchResult.label}</span>
+                                            <span className={`px-2 py-0.5 rounded font-medium ${searchResult.result.found ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-200 text-gray-600'}`}>
+                                                {searchResult.result.found ? `命中 ${searchResult.result.rows.length} 条` : '未命中'}
+                                            </span>
+                                            <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-mono">
+                                                逻辑读: {searchResult.result.pageIOs} 页
+                                            </span>
+                                            {searchResult.result.backToTableIOs > 0 && (
+                                                <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 font-mono">
+                                                    回表读: {searchResult.result.backToTableIOs} 页
+                                                </span>
+                                            )}
+                                            <span className="text-gray-500 font-mono truncate max-w-full">
+                                                路径: {searchResult.result.visitedNodeIds.join(' → ') || '-'}
+                                            </span>
+                                        </div>
+                                        {searchResult.result.rows.length > 0 && (
+                                            <div className="text-gray-600 font-mono truncate">
+                                                结果: {searchResult.result.rows.map(r => `{id:${r.id}, name:${r.name}, age:${r.age}}`).join(', ')}
+                                            </div>
+                                        )}
+                                        <details className="text-[11px] text-gray-500">
+                                            <summary className="cursor-pointer hover:text-indigo-600 select-none">
+                                                查看 I/O 步骤明细（{searchResult.result.steps.length} 步）
+                                            </summary>
+                                            <ol className="mt-1 pl-4 list-decimal space-y-0.5 font-mono max-h-28 overflow-y-auto">
+                                                {searchResult.result.steps.map((step, idx) => (
+                                                    <li key={idx}>{step}</li>
+                                                ))}
+                                            </ol>
+                                        </details>
+                                    </div>
+                                )}
+                            </div>
+
                             <div className="flex-1 min-h-[400px]">
                                 {viewMode === 'clustered' ? (
                                     <TreeVisualizer root={pkTree.root} onNodeClick={handleNodeClick} indexType="primary" />
