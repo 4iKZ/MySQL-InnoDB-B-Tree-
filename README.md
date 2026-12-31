@@ -35,7 +35,7 @@
 集成多模型 AI 支持，点击**叶子节点 (Leaf Page)** 或左侧「开始分析」按钮即可获取上下文相关的专业解释（点击非叶子节点仅用于高亮及其子节点连线，不会触发 AI 请求）：
 *   **Google Gemini**: 默认支持（按需动态加载 `@google/genai` SDK）。
 *   **SiliconFlow (硅基流动)**: 支持 DeepSeek 等 OpenAI 兼容模型。
-*   **Ollama**: 支持通过 OpenAI 兼容接口接入本地 LLM（默认 Base URL 为 `http://localhost:11434/v1`；当前调用层要求 `apiKey` 非空，默认配置预填了占位值 `ollama`）。
+*   **Ollama**: 支持通过 OpenAI 兼容接口接入本地 LLM（默认 Base URL 为 `http://localhost:11434/v1`，无需填写 API Key）。
 *   *场景示例*: 点击非聚簇索引的叶子节点，AI 会解释为什么这里只有 ID 而没有完整数据。
 
 ### 4. DDL 与 Schema 视图
