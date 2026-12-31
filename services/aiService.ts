@@ -1,4 +1,4 @@
-import { AIConfig, AIProvider } from "../types";
+import { AIConfig } from "../types";
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 export const MAX_ERROR_TEXT_LENGTH = 300;
@@ -103,12 +103,25 @@ function extractApiErrorMessage(errorObj: unknown): string {
   return JSON.stringify(errorObj);
 }
 
-export function validateBaseUrl(rawUrl: string, provider: AIProvider): string {
+export function isLocalBaseUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
-    if (provider === AIProvider.GEMINI) {
-      return "";
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
     }
+    return LOCAL_HTTP_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function validateBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
     throw new AIServiceError("INVALID_BASE_URL", "Base URL 不能为空。");
   }
 
@@ -136,7 +149,10 @@ export function validateBaseUrl(rawUrl: string, provider: AIProvider): string {
     throw new AIServiceError("INVALID_BASE_URL", "Base URL 不能包含查询参数或片段（#）。");
   }
 
-  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  const normalizedPath = parsed.pathname
+    .replace(/\/+$/, "")
+    .replace(/\/chat\/completions$/i, "")
+    .replace(/\/+$/, "");
   return `${parsed.origin}${normalizedPath}`;
 }
 
@@ -180,9 +196,10 @@ export class AIService {
     contextData: string,
     options?: GenerateExplanationOptions
   ): PreparedRequest {
+    const baseUrl = validateBaseUrl(this.config.baseUrl ?? "");
     const apiKey = this.config.apiKey?.trim() ?? "";
-    if (this.config.provider !== AIProvider.OLLAMA && !apiKey) {
-      throw new AIServiceError("MISSING_API_KEY", "请先配置 API Key。");
+    if (!isLocalBaseUrl(baseUrl) && !apiKey) {
+      throw new AIServiceError("MISSING_API_KEY", "远程 HTTPS 服务需要填写 API Key。");
     }
 
     const model = this.config.model?.trim() ?? "";
@@ -190,7 +207,6 @@ export class AIService {
       throw new AIServiceError("INVALID_MODEL", "模型名称不能为空。");
     }
 
-    const baseUrl = validateBaseUrl(this.config.baseUrl ?? "", this.config.provider);
     const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const systemInstruction = options?.systemInstruction?.trim() || DEFAULT_SYSTEM_INSTRUCTION;
     const userContent = contextData ? `上下文数据:\n${contextData}\n\n用户问题:\n${prompt}` : prompt;
@@ -274,24 +290,14 @@ export class AIService {
   ): Promise<string> {
     const prepared = this.prepareRequest(prompt, contextData, options);
     return this.executeWithLifecycle(prepared, options, signal =>
-      this.config.provider === AIProvider.GEMINI
-        ? this.callGemini(
-            prepared.userContent,
-            prepared.apiKey,
-            prepared.model,
-            prepared.baseUrl,
-            prepared.systemInstruction,
-            signal,
-            prepared.timeoutMs
-          )
-        : this.callOpenAICompatible(
-            prepared.userContent,
-            prepared.apiKey,
-            prepared.model,
-            prepared.baseUrl,
-            prepared.systemInstruction,
-            signal
-          )
+      this.callOpenAICompatible(
+        prepared.userContent,
+        prepared.apiKey,
+        prepared.model,
+        prepared.baseUrl,
+        prepared.systemInstruction,
+        signal
+      )
     );
   }
 
@@ -302,119 +308,17 @@ export class AIService {
   ): Promise<string> {
     const prepared = this.prepareRequest(prompt, contextData, options);
     return this.executeWithLifecycle(prepared, options, (signal, createAbortError) =>
-      this.config.provider === AIProvider.GEMINI
-        ? this.callGeminiStream(
-            prepared.userContent,
-            prepared.apiKey,
-            prepared.model,
-            prepared.baseUrl,
-            prepared.systemInstruction,
-            signal,
-            prepared.timeoutMs,
-            options.onChunk,
-            createAbortError
-          )
-        : this.callOpenAICompatibleStream(
-            prepared.userContent,
-            prepared.apiKey,
-            prepared.model,
-            prepared.baseUrl,
-            prepared.systemInstruction,
-            signal,
-            options.onChunk,
-            createAbortError
-          )
+      this.callOpenAICompatibleStream(
+        prepared.userContent,
+        prepared.apiKey,
+        prepared.model,
+        prepared.baseUrl,
+        prepared.systemInstruction,
+        signal,
+        options.onChunk,
+        createAbortError
+      )
     );
-  }
-
-  private async createGeminiClient(apiKey: string, baseUrl: string, timeoutMs: number) {
-    const { GoogleGenAI } = await import("@google/genai");
-
-    const httpOptions: { baseUrl?: string; timeout?: number } = {};
-    if (baseUrl) {
-      httpOptions.baseUrl = baseUrl;
-    }
-    if (timeoutMs > 0) {
-      httpOptions.timeout = timeoutMs;
-    }
-
-    return new GoogleGenAI({
-      apiKey,
-      ...(Object.keys(httpOptions).length > 0 ? { httpOptions } : {}),
-    });
-  }
-
-  private async callGemini(
-    userContent: string,
-    apiKey: string,
-    model: string,
-    baseUrl: string,
-    systemInstruction: string,
-    signal: AbortSignal,
-    timeoutMs: number
-  ): Promise<string> {
-    const ai = await this.createGeminiClient(apiKey, baseUrl, timeoutMs);
-
-    const response = await ai.models.generateContent({
-      model,
-      contents: userContent,
-      config: {
-        systemInstruction,
-        abortSignal: signal,
-      },
-    });
-
-    const text = response?.text;
-    if (typeof text !== "string" || !text.trim()) {
-      throw new AIServiceError("INVALID_RESPONSE", "Gemini 未返回有效文本内容。");
-    }
-
-    return text;
-  }
-
-  private async callGeminiStream(
-    userContent: string,
-    apiKey: string,
-    model: string,
-    baseUrl: string,
-    systemInstruction: string,
-    signal: AbortSignal,
-    timeoutMs: number,
-    onChunk: (delta: string) => void,
-    createAbortError: () => AIServiceError
-  ): Promise<string> {
-    const ai = await this.createGeminiClient(apiKey, baseUrl, timeoutMs);
-
-    const stream = await ai.models.generateContentStream({
-      model,
-      contents: userContent,
-      config: {
-        systemInstruction,
-        abortSignal: signal,
-      },
-    });
-
-    let fullText = "";
-    for await (const chunk of stream) {
-      if (signal.aborted) {
-        throw createAbortError();
-      }
-      const text = chunk?.text;
-      if (typeof text === "string" && text.length > 0) {
-        fullText += text;
-        onChunk(text);
-      }
-    }
-
-    if (signal.aborted) {
-      throw createAbortError();
-    }
-
-    if (!fullText.trim()) {
-      throw new AIServiceError("INVALID_RESPONSE", "Gemini 未返回有效文本内容。");
-    }
-
-    return fullText;
   }
 
   private buildOpenAIHeaders(apiKey: string): Record<string, string> {

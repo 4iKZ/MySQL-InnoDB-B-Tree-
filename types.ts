@@ -87,36 +87,14 @@ export interface PresetScenario {
 }
 
 // AI Configuration Types
-export enum AIProvider {
-  GEMINI = 'GEMINI',
-  SILICONFLOW = 'SILICONFLOW',
-  OLLAMA = 'OLLAMA',
-}
-
 export interface AIConfig {
-  provider: AIProvider;
-  apiKey: string; // For Gemini and SiliconFlow
-  baseUrl: string; // Primarily for Ollama (e.g., http://localhost:11434/v1) or SiliconFlow
-  model: string;
+  baseUrl: string; // 任意 OpenAI 兼容接口 Base URL（兼容含或不含末尾 /chat/completions）
+  apiKey: string;  // 远程 HTTPS 必填；本机地址（localhost / 127.0.0.1 / [::1]）可选
+  model: string;   // 任意自由输入的模型 ID，不限定任何厂商或下拉选项
 }
 
-export const DEFAULT_AI_CONFIG: Record<AIProvider, AIConfig> = {
-  [AIProvider.GEMINI]: {
-    provider: AIProvider.GEMINI,
-    apiKey: '',
-    baseUrl: '',
-    model: 'gemini-2.5-flash',
-  },
-  [AIProvider.SILICONFLOW]: {
-    provider: AIProvider.SILICONFLOW,
-    apiKey: '',
-    baseUrl: 'https://api.siliconflow.cn/v1',
-    model: 'deepseek-ai/DeepSeek-V3', // Popular model on SiliconFlow
-  },
-  [AIProvider.OLLAMA]: {
-    provider: AIProvider.OLLAMA,
-    apiKey: 'ollama', // Not usually needed but required for some headers
-    baseUrl: 'http://localhost:11434/v1',
-    model: 'llama3',
-  },
+export const DEFAULT_AI_CONFIG: AIConfig = {
+  baseUrl: '',
+  apiKey: '',
+  model: '',
 };

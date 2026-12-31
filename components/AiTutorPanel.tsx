@@ -20,8 +20,8 @@ export interface AiTutorPanelProps {
   aiResponse: string;
   isThinking: boolean;
   isStreaming: boolean;
-  isApiKeyMissing: boolean;
-  providerLabel?: string;
+  isConfigMissing: boolean;
+  endpointLabel?: string;
   modelLabel?: string;
   onAskAI: () => void;
   onQuickAsk?: (targetView: 'clustered' | 'secondary' | 'ddl') => void;
@@ -71,8 +71,8 @@ const AiTutorPanel: React.FC<AiTutorPanelProps> = ({
   aiResponse,
   isThinking,
   isStreaming,
-  isApiKeyMissing,
-  providerLabel,
+  isConfigMissing,
+  endpointLabel,
   modelLabel,
   onAskAI,
   onQuickAsk,
@@ -152,8 +152,8 @@ const AiTutorPanel: React.FC<AiTutorPanelProps> = ({
                 <div className="min-w-0">
                   <h2 className="font-bold text-sm leading-tight">AI 助教</h2>
                   <p className="text-[11px] text-indigo-100/90 truncate">
-                    {providerLabel
-                      ? `${providerLabel}${modelLabel ? ` · ${modelLabel}` : ''}`
+                    {endpointLabel || modelLabel
+                      ? `${modelLabel || '未配置模型'} · ${endpointLabel || 'OpenAI Compatible'}`
                       : viewMode === 'clustered'
                         ? '解释主键 B+ 树结构'
                         : viewMode === 'secondary'
@@ -237,9 +237,9 @@ const AiTutorPanel: React.FC<AiTutorPanelProps> = ({
                 ))}
               </div>
 
-              {isApiKeyMissing && (
+              {isConfigMissing && (
                 <div className="flex items-center justify-between gap-2 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800/60 text-red-700 dark:text-red-300 rounded-lg px-2.5 py-1.5 text-[11px]">
-                  <span>尚未配置 API Key</span>
+                  <span>尚未完成 AI 接口配置</span>
                   <button
                     type="button"
                     onClick={onOpenSettings}

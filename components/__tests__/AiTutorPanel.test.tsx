@@ -17,9 +17,9 @@ const createProps = (overrides: Partial<AiTutorPanelProps> = {}): AiTutorPanelPr
   aiResponse: '',
   isThinking: false,
   isStreaming: false,
-  isApiKeyMissing: false,
-  providerLabel: 'GEMINI',
-  modelLabel: 'gemini-2.5-flash',
+  isConfigMissing: false,
+  endpointLabel: 'OpenAI Compatible',
+  modelLabel: 'custom-model',
   onAskAI: vi.fn(),
   onStop: vi.fn(),
   onOpenSettings: vi.fn(),
@@ -93,7 +93,7 @@ describe('AiTutorPanel', () => {
     });
   });
 
-  it('triggers onAskAI, onStop while streaming, and onOpenSettings when API key missing', () => {
+  it('triggers onAskAI, onStop while streaming, and onOpenSettings when config missing', () => {
     const onAskAI = vi.fn();
     const onStop = vi.fn();
     const onOpenSettings = vi.fn();
@@ -101,7 +101,7 @@ describe('AiTutorPanel', () => {
     const { rerender } = render(
       <AiTutorPanel
         {...createProps({
-          isApiKeyMissing: true,
+          isConfigMissing: true,
           onAskAI,
           onStop,
           onOpenSettings,

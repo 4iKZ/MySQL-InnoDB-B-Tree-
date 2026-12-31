@@ -1,101 +1,108 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { AIProvider, type AIConfig } from '../../types';
+import type { AIConfig } from '../../types';
+import { AIService, AIServiceError, isLocalBaseUrl, validateBaseUrl } from '../aiService';
 
-const { googleGenAIMock, generateContentMock, generateContentStreamMock } = vi.hoisted(() => ({
-  googleGenAIMock: vi.fn(),
-  generateContentMock: vi.fn(),
-  generateContentStreamMock: vi.fn(),
-}));
+describe('isLocalBaseUrl', () => {
+  it('识别本机 HTTP / HTTPS 地址为 true', () => {
+    expect(isLocalBaseUrl('http://localhost:11434/v1')).toBe(true);
+    expect(isLocalBaseUrl('https://localhost:8443/v1')).toBe(true);
+    expect(isLocalBaseUrl('http://127.0.0.1:8080/v1')).toBe(true);
+    expect(isLocalBaseUrl('http://[::1]:11434/v1')).toBe(true);
+    expect(isLocalBaseUrl('  http://LOCALHOST:3000/v1  ')).toBe(true);
+  });
 
-vi.mock('@google/genai', () => ({
-  GoogleGenAI: googleGenAIMock,
-}));
-
-import { AIService, AIServiceError, validateBaseUrl } from '../aiService';
+  it('非本机地址、伪造域名、非 HTTP(S) 协议或解析失败时安全返回 false', () => {
+    const cases = [
+      '',
+      '   ',
+      '/v1',
+      'not-a-valid-url',
+      'https://api.example.com/v1',
+      'http://example.com/v1',
+      'http://localhost.evil.com/v1',
+      'http://127.0.0.1.evil.com/v1',
+      'ftp://localhost/v1',
+      'javascript:alert(1)',
+    ];
+    for (const url of cases) {
+      expect(isLocalBaseUrl(url)).toBe(false);
+    }
+  });
+});
 
 describe('validateBaseUrl', () => {
-  it('Gemini 模式允许空字符串并原样返回', () => {
-    expect(validateBaseUrl('', AIProvider.GEMINI)).toBe('');
-    expect(validateBaseUrl('   ', AIProvider.GEMINI)).toBe('');
+  it('拒绝空字符串、空白与相对路径', () => {
+    expect(() => validateBaseUrl('')).toThrowError(AIServiceError);
+    expect(() => validateBaseUrl('   ')).toThrowError(AIServiceError);
+    expect(() => validateBaseUrl('/v1')).toThrowError(AIServiceError);
+    expect(() => validateBaseUrl('/api/chat/completions')).toThrowError(AIServiceError);
   });
 
-  it('OpenAI 兼容模式拒绝空字符串与相对路径', () => {
-    expect(() => validateBaseUrl('', AIProvider.SILICONFLOW)).toThrowError(AIServiceError);
-    expect(() => validateBaseUrl('   ', AIProvider.OLLAMA)).toThrowError(AIServiceError);
-    expect(() => validateBaseUrl('/v1', AIProvider.SILICONFLOW)).toThrowError(AIServiceError);
-    expect(() => validateBaseUrl('/api/chat', AIProvider.GEMINI)).toThrowError(AIServiceError);
-  });
-
-  it('应拒绝非本机 HTTP、伪造 localhost 域名、非法协议与 query/hash', () => {
+  it('拒绝非本机 HTTP、伪造 localhost 域名、非法协议与 query/hash', () => {
     const invalidUrls = [
       'http://example.com/v1',
-      'http://api.siliconflow.cn/v1',
+      'http://api.example.com/v1',
       'http://localhost.evil.com/v1',
       'http://127.0.0.1.evil.com/v1',
       'ftp://example.com/v1',
       'javascript:alert(1)',
-      'https://api.siliconflow.cn/v1?foo=bar',
-      'https://api.siliconflow.cn/v1#section',
+      'https://api.example.com/v1?foo=bar',
+      'https://api.example.com/v1#section',
     ];
 
     for (const url of invalidUrls) {
-      expect(() => validateBaseUrl(url, AIProvider.SILICONFLOW)).toThrowError(AIServiceError);
+      expect(() => validateBaseUrl(url)).toThrowError(AIServiceError);
     }
   });
 
-  it('应允许 HTTPS 及本机 localhost / 127.0.0.1 / [::1] 的 HTTP 并去除末尾斜杠', () => {
-    expect(validateBaseUrl('https://api.siliconflow.cn/v1///', AIProvider.SILICONFLOW)).toBe(
-      'https://api.siliconflow.cn/v1'
+  it('允许 HTTPS 及本机 HTTP 并剥离末尾斜杠与 /chat/completions', () => {
+    expect(validateBaseUrl('https://api.example.com/v1///')).toBe(
+      'https://api.example.com/v1'
     );
-    expect(validateBaseUrl('https://proxy.example.com/', AIProvider.GEMINI)).toBe(
+    expect(validateBaseUrl('https://api.example.com/v1/chat/completions')).toBe(
+      'https://api.example.com/v1'
+    );
+    expect(validateBaseUrl('https://api.example.com/v1/chat/completions///')).toBe(
+      'https://api.example.com/v1'
+    );
+    expect(validateBaseUrl('https://api.example.com/chat/completions/')).toBe(
+      'https://api.example.com'
+    );
+    expect(validateBaseUrl('https://proxy.example.com/')).toBe(
       'https://proxy.example.com'
     );
-    expect(validateBaseUrl('http://localhost:11434/v1/', AIProvider.OLLAMA)).toBe(
+    expect(validateBaseUrl('http://localhost:11434/v1/')).toBe(
       'http://localhost:11434/v1'
     );
-    expect(validateBaseUrl('http://127.0.0.1:11434/v1///', AIProvider.OLLAMA)).toBe(
+    expect(validateBaseUrl('http://localhost:11434/v1/chat/completions/')).toBe(
+      'http://localhost:11434/v1'
+    );
+    expect(validateBaseUrl('http://127.0.0.1:11434/v1///')).toBe(
       'http://127.0.0.1:11434/v1'
     );
-    expect(validateBaseUrl('http://[::1]:11434/v1/', AIProvider.OLLAMA)).toBe(
+    expect(validateBaseUrl('http://[::1]:11434/v1/')).toBe(
       'http://[::1]:11434/v1'
     );
   });
 });
 
-describe('AIService', () => {
-  const siliconFlowConfig: AIConfig = {
-    provider: AIProvider.SILICONFLOW,
-    apiKey: 'sk-test',
-    baseUrl: 'https://api.siliconflow.cn/v1',
-    model: 'deepseek-ai/DeepSeek-V3',
+describe('AIService (OpenAI Compatible)', () => {
+  const remoteConfig: AIConfig = {
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'sk-test-token',
+    model: 'deepseek-chat',
   };
 
-  const geminiConfig: AIConfig = {
-    provider: AIProvider.GEMINI,
-    apiKey: 'gemini-key',
-    baseUrl: '',
-    model: 'gemini-2.5-flash',
-  };
-
-  const ollamaConfig: AIConfig = {
-    provider: AIProvider.OLLAMA,
-    apiKey: '',
+  const localConfig: AIConfig = {
     baseUrl: 'http://localhost:11434/v1',
-    model: 'llama3',
+    apiKey: '',
+    model: 'custom-local-llm',
   };
 
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    googleGenAIMock.mockImplementation(function GoogleGenAIStub() {
-      return {
-        models: {
-          generateContent: generateContentMock,
-          generateContentStream: generateContentStreamMock,
-        },
-      };
-    });
   });
 
   afterEach(() => {
@@ -103,106 +110,37 @@ describe('AIService', () => {
     vi.useRealTimers();
   });
 
-  it('非 Ollama 缺少 API Key 时应抛出 AIServiceError(MISSING_API_KEY)', async () => {
-    const service = new AIService({ ...siliconFlowConfig, apiKey: '   ' });
+  it('远程 HTTPS 缺少 API Key 时抛出 AIServiceError(MISSING_API_KEY)', async () => {
+    const service = new AIService({ ...remoteConfig, apiKey: '   ' });
     await expect(service.generateExplanation('p', 'c')).rejects.toMatchObject({
       name: 'AIServiceError',
       code: 'MISSING_API_KEY',
     });
 
-    const geminiService = new AIService({ ...geminiConfig, apiKey: '' });
-    await expect(geminiService.generateExplanation('p', 'c')).rejects.toMatchObject({
+    const emptyKeyService = new AIService({ ...remoteConfig, apiKey: '' });
+    await expect(emptyKeyService.generateExplanation('p', 'c')).rejects.toMatchObject({
       name: 'AIServiceError',
       code: 'MISSING_API_KEY',
     });
   });
 
-  it('模型名称为空时应抛出 AIServiceError(INVALID_MODEL)', async () => {
-    const service = new AIService({ ...siliconFlowConfig, model: '   ' });
+  it('模型名称为空时抛出 AIServiceError(INVALID_MODEL)', async () => {
+    const service = new AIService({ ...remoteConfig, model: '   ' });
     await expect(service.generateExplanation('p', 'c')).rejects.toMatchObject({
       name: 'AIServiceError',
       code: 'INVALID_MODEL',
     });
   });
 
-  it('Gemini 分支应真实调用 @google/genai 并在 baseUrl 为空时省略 httpOptions.baseUrl', async () => {
-    generateContentMock.mockResolvedValue({ text: 'gemini reply' });
-    const service = new AIService(geminiConfig);
-
-    const text = await service.generateExplanation('问题', '上下文', {
-      systemInstruction: '自定义系统提示',
-      timeoutMs: 15_000,
-    });
-
-    expect(text).toBe('gemini reply');
-    expect(googleGenAIMock).toHaveBeenCalledTimes(1);
-    expect(googleGenAIMock).toHaveBeenCalledWith({
-      apiKey: 'gemini-key',
-      httpOptions: { timeout: 15_000 },
-    });
-    expect(generateContentMock).toHaveBeenCalledWith({
-      model: 'gemini-2.5-flash',
-      contents: '上下文数据:\n上下文\n\n用户问题:\n问题',
-      config: expect.objectContaining({
-        systemInstruction: '自定义系统提示',
-        abortSignal: expect.any(AbortSignal),
-      }),
-    });
-  });
-
-  it('Gemini 分支应校验并透传归一化后的 httpOptions.baseUrl', async () => {
-    generateContentMock.mockResolvedValue({ text: 'proxy reply' });
-    const service = new AIService({
-      ...geminiConfig,
-      baseUrl: 'https://proxy.example.com///',
-    });
-
-    const text = await service.generateExplanation('p', 'c');
-    expect(text).toBe('proxy reply');
-    expect(googleGenAIMock).toHaveBeenCalledWith({
-      apiKey: 'gemini-key',
-      httpOptions: {
-        baseUrl: 'https://proxy.example.com',
-        timeout: 30_000,
-      },
-    });
-  });
-
-  it('Gemini 分支应拒绝非法 baseUrl', async () => {
-    const service = new AIService({
-      ...geminiConfig,
-      baseUrl: 'http://example.com/proxy',
-    });
-    await expect(service.generateExplanation('p', 'c')).rejects.toMatchObject({
-      code: 'INVALID_BASE_URL',
-    });
-    expect(googleGenAIMock).not.toHaveBeenCalled();
-  });
-
-  it('Gemini 分支异常应抛出结构化 AIServiceError 且保留 status', async () => {
-    const sdkError = Object.assign(new Error('invalid api key'), { status: 403 });
-    generateContentMock.mockRejectedValue(sdkError);
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    const service = new AIService(geminiConfig);
+  it('Base URL 非法时抛出 AIServiceError(INVALID_BASE_URL)', async () => {
+    const service = new AIService({ ...remoteConfig, baseUrl: 'http://remote.example.com/v1' });
     await expect(service.generateExplanation('p', 'c')).rejects.toMatchObject({
       name: 'AIServiceError',
-      code: 'HTTP_ERROR',
-      status: 403,
-      message: expect.stringContaining('invalid api key'),
-    });
-    consoleSpy.mockRestore();
-  });
-
-  it('Gemini 分支返回空文本时应抛出 INVALID_RESPONSE', async () => {
-    generateContentMock.mockResolvedValue({ text: '   ' });
-    const service = new AIService(geminiConfig);
-    await expect(service.generateExplanation('p', 'c')).rejects.toMatchObject({
-      code: 'INVALID_RESPONSE',
+      code: 'INVALID_BASE_URL',
     });
   });
 
-  it('Ollama 空 Key 与纯空白 Key 均免校验且不发送 Authorization 头', async () => {
+  it('本机地址空 Key 与纯空白 Key 免校验且不发送 Authorization 头', async () => {
     const fetchMock = vi.fn().mockImplementation(async () =>
       new Response(JSON.stringify({ choices: [{ message: { content: 'local ok' } }] }), {
         status: 200,
@@ -214,9 +152,9 @@ describe('AIService', () => {
     for (const apiKey of ['', '   ']) {
       fetchMock.mockClear();
       const service = new AIService({
-        ...ollamaConfig,
+        ...localConfig,
         apiKey,
-        baseUrl: 'http://localhost:11434/v1/',
+        baseUrl: 'http://localhost:11434/v1/chat/completions/',
       });
       const text = await service.generateExplanation('hi', 'ctx');
       expect(text).toBe('local ok');
@@ -228,22 +166,22 @@ describe('AIService', () => {
     }
   });
 
-  it('Ollama 配置了非空 Key 时应附带 Authorization Bearer 头', async () => {
+  it('本机地址填写了非空 Key 时应附带 Authorization Bearer 头', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ choices: [{ message: { content: 'ollama auth ok' } }] }), {
+      new Response(JSON.stringify({ choices: [{ message: { content: 'local auth ok' } }] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
     );
     globalThis.fetch = fetchMock;
 
-    const service = new AIService({ ...ollamaConfig, apiKey: 'ollama' });
+    const service = new AIService({ ...localConfig, apiKey: 'local-secret' });
     const text = await service.generateExplanation('hi', 'ctx');
-    expect(text).toBe('ollama auth ok');
-    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer ollama');
+    expect(text).toBe('local auth ok');
+    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer local-secret');
   });
 
-  it('OpenAI-compatible 应归一化 URL 并发送正确的 Headers 与 Body', async () => {
+  it('自动规范化末尾斜杠与 /chat/completions 并发送标准 OpenAI 请求', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ choices: [{ message: { content: 'hello' } }] }), {
         status: 200,
@@ -253,8 +191,9 @@ describe('AIService', () => {
     globalThis.fetch = fetchMock;
 
     const service = new AIService({
-      ...siliconFlowConfig,
-      baseUrl: 'https://api.siliconflow.cn/v1///',
+      ...remoteConfig,
+      baseUrl: 'https://api.example.com/v1/chat/completions///',
+      model: 'qwen-plus',
     });
     const text = await service.generateExplanation('解释 DDL', 'CREATE TABLE users (id INT);', {
       systemInstruction: '你是 SQL 专家',
@@ -263,15 +202,15 @@ describe('AIService', () => {
     expect(text).toBe('hello');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('https://api.siliconflow.cn/v1/chat/completions');
+    expect(url).toBe('https://api.example.com/v1/chat/completions');
     expect(init.method).toBe('POST');
     expect(init.headers).toEqual({
       'Content-Type': 'application/json',
-      Authorization: 'Bearer sk-test',
+      Authorization: 'Bearer sk-test-token',
     });
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(JSON.parse(init.body)).toEqual({
-      model: 'deepseek-ai/DeepSeek-V3',
+      model: 'qwen-plus',
       messages: [
         { role: 'system', content: '你是 SQL 专家' },
         { role: 'user', content: '上下文数据:\nCREATE TABLE users (id INT);\n\n用户问题:\n解释 DDL' },
@@ -280,7 +219,7 @@ describe('AIService', () => {
     });
   });
 
-  it('OpenAI-compatible 非 2xx 响应应抛出 HTTP_ERROR 并截断超长错误体', async () => {
+  it('非 2xx 响应抛出 HTTP_ERROR 并截断超长错误体至 300 字符', async () => {
     const longBody = 'E'.repeat(500);
     globalThis.fetch = vi.fn().mockResolvedValue(
       new Response(longBody, {
@@ -289,7 +228,7 @@ describe('AIService', () => {
       })
     );
 
-    const service = new AIService(siliconFlowConfig);
+    const service = new AIService(remoteConfig);
     await expect(service.generateExplanation('p', 'c')).rejects.toSatisfy((error: unknown) => {
       if (!(error instanceof AIServiceError)) return false;
       expect(error.code).toBe('HTTP_ERROR');
@@ -301,14 +240,14 @@ describe('AIService', () => {
     });
   });
 
-  it('OpenAI-compatible 应拒绝非 JSON content-type 与损坏 JSON', async () => {
+  it('拒绝非 JSON content-type 与损坏 JSON', async () => {
     globalThis.fetch = vi.fn().mockResolvedValueOnce(
       new Response('<html>502 Bad Gateway</html>', {
         status: 200,
         headers: { 'Content-Type': 'text/html' },
       })
     );
-    const service = new AIService(siliconFlowConfig);
+    const service = new AIService(remoteConfig);
     await expect(service.generateExplanation('p', 'c')).rejects.toMatchObject({
       code: 'INVALID_RESPONSE',
       message: expect.stringContaining('text/html'),
@@ -326,14 +265,14 @@ describe('AIService', () => {
     });
   });
 
-  it('OpenAI-compatible 响应体包含 data.error 或缺少 content 时应抛出结构化错误', async () => {
+  it('响应体包含 data.error 或缺少 content 时抛出结构化错误', async () => {
     globalThis.fetch = vi.fn().mockResolvedValueOnce(
       new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
     );
-    const service = new AIService(siliconFlowConfig);
+    const service = new AIService(remoteConfig);
     await expect(service.generateExplanation('p', 'c')).rejects.toMatchObject({
       code: 'API_ERROR',
       message: expect.stringContaining('quota exceeded'),
@@ -353,7 +292,7 @@ describe('AIService', () => {
   it('支持外部 AbortSignal 预取消与进行中取消', async () => {
     const fetchMock = vi.fn();
     globalThis.fetch = fetchMock;
-    const service = new AIService(siliconFlowConfig);
+    const service = new AIService(remoteConfig);
 
     const alreadyAborted = new AbortController();
     alreadyAborted.abort();
@@ -376,7 +315,7 @@ describe('AIService', () => {
     await expect(pending).rejects.toMatchObject({ code: 'ABORTED' });
   });
 
-  it('请求超过 timeoutMs 时应抛出 AIServiceError(TIMEOUT)', async () => {
+  it('请求超过 timeoutMs 时抛出 AIServiceError(TIMEOUT)', async () => {
     vi.useFakeTimers();
     globalThis.fetch = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
       return new Promise((_resolve, reject) => {
@@ -386,7 +325,7 @@ describe('AIService', () => {
       });
     });
 
-    const service = new AIService(siliconFlowConfig);
+    const service = new AIService(remoteConfig);
     const pending = service.generateExplanation('p', 'c', { timeoutMs: 250 });
     const assertion = expect(pending).rejects.toMatchObject({
       code: 'TIMEOUT',
@@ -394,21 +333,6 @@ describe('AIService', () => {
     });
 
     await vi.advanceTimersByTimeAsync(250);
-    await assertion;
-  });
-
-  it('Gemini SDK 挂起未响应 abortSignal 时也应在 timeoutMs 后超时', async () => {
-    vi.useFakeTimers();
-    generateContentMock.mockImplementation(() => new Promise(() => {}));
-
-    const service = new AIService(geminiConfig);
-    const pending = service.generateExplanation('p', 'c', { timeoutMs: 200 });
-    const assertion = expect(pending).rejects.toMatchObject({
-      code: 'TIMEOUT',
-      message: expect.stringContaining('200ms'),
-    });
-
-    await vi.advanceTimersByTimeAsync(200);
     await assertion;
   });
 
@@ -424,77 +348,7 @@ describe('AIService', () => {
       });
     }
 
-    it('Gemini generateContentStream 逐块回调并拼接完整文本', async () => {
-      async function* fakeStream() {
-        yield { text: '你好' };
-        yield { text: '' };
-        yield { text: '，B+ 树' };
-        yield { text: '已分析完成。' };
-      }
-      generateContentStreamMock.mockResolvedValue(fakeStream());
-
-      const deltas: string[] = [];
-      const service = new AIService(geminiConfig);
-      const result = await service.generateExplanationStream('解释结构', 'ctx', {
-        systemInstruction: 'sys',
-        onChunk: delta => deltas.push(delta),
-      });
-
-      expect(deltas).toEqual(['你好', '，B+ 树', '已分析完成。']);
-      expect(result).toBe('你好，B+ 树已分析完成。');
-      expect(generateContentStreamMock).toHaveBeenCalledWith({
-        model: 'gemini-2.5-flash',
-        contents: '上下文数据:\nctx\n\n用户问题:\n解释结构',
-        config: expect.objectContaining({
-          systemInstruction: 'sys',
-          abortSignal: expect.any(AbortSignal),
-        }),
-      });
-    });
-
-    it('Gemini 流式返回空内容时应抛出 INVALID_RESPONSE', async () => {
-      async function* emptyStream() {
-        yield { text: '   ' };
-      }
-      generateContentStreamMock.mockResolvedValue(emptyStream());
-
-      const service = new AIService(geminiConfig);
-      await expect(
-        service.generateExplanationStream('p', 'c', { onChunk: () => {} })
-      ).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
-    });
-
-    it('Gemini 流式支持外部 AbortSignal 中止与 timeoutMs 超时', async () => {
-      const controller = new AbortController();
-      async function* slowStream() {
-        yield { text: '第一段' };
-        controller.abort();
-        yield { text: '不应到达' };
-      }
-      generateContentStreamMock.mockResolvedValue(slowStream());
-
-      const deltas: string[] = [];
-      const service = new AIService(geminiConfig);
-      await expect(
-        service.generateExplanationStream('p', 'c', {
-          signal: controller.signal,
-          onChunk: delta => deltas.push(delta),
-        })
-      ).rejects.toMatchObject({ code: 'ABORTED' });
-      expect(deltas).toEqual(['第一段']);
-
-      vi.useFakeTimers();
-      generateContentStreamMock.mockImplementation(() => new Promise(() => {}));
-      const pending = service.generateExplanationStream('p', 'c', {
-        timeoutMs: 180,
-        onChunk: () => {},
-      });
-      const assertion = expect(pending).rejects.toMatchObject({ code: 'TIMEOUT' });
-      await vi.advanceTimersByTimeAsync(180);
-      await assertion;
-    });
-
-    it('OpenAI SSE 正确处理跨 chunk 拆行、UTF-8 多字节、CRLF、注释行与 [DONE]', async () => {
+    it('正确处理跨 chunk 拆行、UTF-8 多字节、CRLF、注释行与 [DONE]', async () => {
       const encoder = new TextEncoder();
       const rawSse = [
         ': keep-alive\r\n',
@@ -507,7 +361,6 @@ describe('AIService', () => {
       ].join('');
       const bytes = encoder.encode(rawSse);
 
-      // Slice into small arbitrary chunks to split CRLF, JSON lines, and multi-byte UTF-8 chars
       const chunks: Uint8Array[] = [];
       for (let i = 0; i < bytes.length; i += 7) {
         chunks.push(bytes.slice(i, i + 7));
@@ -522,17 +375,21 @@ describe('AIService', () => {
       globalThis.fetch = fetchMock;
 
       const deltas: string[] = [];
-      const service = new AIService(siliconFlowConfig);
+      const service = new AIService({
+        ...remoteConfig,
+        baseUrl: 'https://api.example.com/v1/chat/completions/',
+      });
       const result = await service.generateExplanationStream('解释', 'ctx', {
         onChunk: delta => deltas.push(delta),
       });
 
+      expect(fetchMock.mock.calls[0][0]).toBe('https://api.example.com/v1/chat/completions');
       expect(JSON.parse(fetchMock.mock.calls[0][1].body).stream).toBe(true);
       expect(deltas.join('')).toBe('InnoDB 聚簇索引');
       expect(result).toBe('InnoDB 聚簇索引');
     });
 
-    it('OpenAI SSE 遇到 data.error 或 HTTP 错误应抛出结构化错误', async () => {
+    it('SSE 遇到 data.error 或 HTTP 错误应抛出结构化错误', async () => {
       const encoder = new TextEncoder();
       globalThis.fetch = vi.fn().mockResolvedValueOnce(
         new Response(
@@ -544,7 +401,7 @@ describe('AIService', () => {
         )
       );
 
-      const service = new AIService(siliconFlowConfig);
+      const service = new AIService(remoteConfig);
       await expect(
         service.generateExplanationStream('p', 'c', { onChunk: () => {} })
       ).rejects.toMatchObject({
@@ -566,7 +423,7 @@ describe('AIService', () => {
       });
     });
 
-    it('OpenAI 流式请求收到普通 application/json 响应时兼容降级并回调 onChunk', async () => {
+    it('流式请求收到普通 application/json 响应时兼容降级并回调 onChunk', async () => {
       globalThis.fetch = vi.fn().mockResolvedValue(
         new Response(JSON.stringify({ choices: [{ message: { content: 'fallback json text' } }] }), {
           status: 200,
@@ -575,7 +432,7 @@ describe('AIService', () => {
       );
 
       const deltas: string[] = [];
-      const service = new AIService(siliconFlowConfig);
+      const service = new AIService(remoteConfig);
       const result = await service.generateExplanationStream('p', 'c', {
         onChunk: delta => deltas.push(delta),
       });
@@ -584,7 +441,7 @@ describe('AIService', () => {
       expect(result).toBe('fallback json text');
     });
 
-    it('OpenAI SSE 支持外部 Abort 取消进行中的流', async () => {
+    it('SSE 支持外部 Abort 取消进行中的流与 timeoutMs 超时', async () => {
       const encoder = new TextEncoder();
       const controller = new AbortController();
       const stream = new ReadableStream<Uint8Array>({
@@ -601,7 +458,7 @@ describe('AIService', () => {
       );
 
       const deltas: string[] = [];
-      const service = new AIService(siliconFlowConfig);
+      const service = new AIService(remoteConfig);
       const pending = service.generateExplanationStream('p', 'c', {
         signal: controller.signal,
         onChunk: delta => {
@@ -612,6 +469,23 @@ describe('AIService', () => {
 
       await expect(pending).rejects.toMatchObject({ code: 'ABORTED' });
       expect(deltas).toEqual(['part1']);
+
+      vi.useFakeTimers();
+      globalThis.fetch = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          });
+        });
+      });
+
+      const timedPending = service.generateExplanationStream('p', 'c', {
+        timeoutMs: 180,
+        onChunk: () => {},
+      });
+      const assertion = expect(timedPending).rejects.toMatchObject({ code: 'TIMEOUT' });
+      await vi.advanceTimersByTimeAsync(180);
+      await assertion;
     });
   });
 });

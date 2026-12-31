@@ -119,7 +119,7 @@ test.describe('InnoDB B+ Tree Visualizer E2E', () => {
     expect(await page.locator('[data-highlighted="true"]').count()).toBeGreaterThanOrEqual(1);
   });
 
-  test('6. toggles dark mode and validates/persists AI settings across reload', async ({ page }) => {
+  test('6. toggles dark mode and validates/persists vendor-neutral OpenAI-compatible AI settings', async ({ page }) => {
     await page.goto('/');
 
     const html = page.locator('html');
@@ -131,25 +131,60 @@ test.describe('InnoDB B+ Tree Visualizer E2E', () => {
     await page.getByRole('button', { name: 'AI 设置' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('combobox')).toHaveCount(0);
 
-    // Empty model validation
-    const modelInput = page.getByLabel('模型名称');
-    await modelInput.fill('   ');
-    await page.getByRole('button', { name: /保存并在本地缓存/ }).click();
-    await expect(dialog.getByRole('alert')).toContainText('模型名称不能为空');
+    const baseUrlInput = dialog.getByLabel(/Base URL/i);
+    const apiKeyInput = dialog.getByLabel(/API Key/i);
+    const modelInput = dialog.getByLabel(/模型名称/i);
+    const saveButton = dialog.getByRole('button', { name: /保存并在本地缓存/ });
 
-    // Valid save persists in localStorage across reload
-    await modelInput.fill('gemini-2.5-flash');
-    await page.getByLabel(/API Key/i).fill('test-e2e-key-123');
-    await page.getByRole('button', { name: /保存并在本地缓存/ }).click();
+    // Empty Base URL validation
+    await saveButton.click();
+    await expect(dialog.getByRole('alert')).toContainText('Base URL 不能为空');
+
+    // Local endpoint allows saving without API Key
+    await baseUrlInput.fill('http://localhost:11434/v1/chat/completions/');
+    await expect(dialog.getByLabel(/API Key（可选）/)).toBeVisible();
+    await modelInput.fill('custom-local-llm');
+    await saveButton.click();
     await expect(dialog).toHaveCount(0);
 
-    const saved = await page.evaluate(() => localStorage.getItem('innodb_viz_ai_config'));
-    expect(saved).toContain('test-e2e-key-123');
+    const localSaved = await page.evaluate(() => localStorage.getItem('innodb_viz_ai_config'));
+    expect(localSaved).toBe(
+      JSON.stringify({
+        baseUrl: 'http://localhost:11434/v1',
+        apiKey: '',
+        model: 'custom-local-llm',
+      })
+    );
+
+    // Reopen and validate remote HTTPS requires API Key & normalizes /chat/completions
+    await page.getByRole('button', { name: 'AI 设置' }).click();
+    await expect(dialog).toBeVisible();
+    await baseUrlInput.fill('https://api.example.com/v1/chat/completions/');
+    await modelInput.fill('deepseek-chat');
+    await saveButton.click();
+    await expect(dialog.getByRole('alert')).toContainText('API Key');
+
+    // Valid remote save persists in localStorage across reload
+    await apiKeyInput.fill('test-e2e-key-123');
+    await saveButton.click();
+    await expect(dialog).toHaveCount(0);
+
+    const remoteSaved = await page.evaluate(() => localStorage.getItem('innodb_viz_ai_config'));
+    expect(remoteSaved).toBe(
+      JSON.stringify({
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'test-e2e-key-123',
+        model: 'deepseek-chat',
+      })
+    );
 
     await page.reload();
     await expect(html).toHaveClass(/\bdark\b/);
     await page.getByRole('button', { name: 'AI 设置' }).click();
-    await expect(page.getByLabel(/API Key/i)).toHaveValue('test-e2e-key-123');
+    await expect(dialog.getByLabel(/Base URL/i)).toHaveValue('https://api.example.com/v1');
+    await expect(dialog.getByLabel(/API Key/i)).toHaveValue('test-e2e-key-123');
+    await expect(dialog.getByLabel(/模型名称/i)).toHaveValue('deepseek-chat');
   });
 });

@@ -1,8 +1,8 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { BPlusTree } from '../utils/bPlusTreeLogic';
-import { AIService, AIServiceError } from '../services/aiService';
+import { AIService, AIServiceError, isLocalBaseUrl, validateBaseUrl } from '../services/aiService';
 import type { ToastVariant } from '../components/Toast';
-import { AIConfig, AIProvider, DEFAULT_AI_CONFIG, TableRow } from '../types';
+import { AIConfig, DEFAULT_AI_CONFIG, TableRow } from '../types';
 
 export const AI_CONFIG_STORAGE_KEY = 'innodb_viz_ai_config';
 export const MAX_CONTEXT_JSON_LENGTH = 12_000;
@@ -18,11 +18,8 @@ export const DDL_SYSTEM_INSTRUCTION =
 
 export type AIViewMode = 'clustered' | 'secondary' | 'ddl';
 
-export const isValidProvider = (value: unknown): value is AIProvider =>
-  typeof value === 'string' && Object.values(AIProvider).includes(value as AIProvider);
-
 export const loadSavedConfig = (): AIConfig => {
-  const fallback = DEFAULT_AI_CONFIG[AIProvider.GEMINI];
+  const fallback: AIConfig = { ...DEFAULT_AI_CONFIG };
   try {
     const savedConfig = localStorage.getItem(AI_CONFIG_STORAGE_KEY);
     if (!savedConfig) return fallback;
@@ -31,14 +28,10 @@ export const loadSavedConfig = (): AIConfig => {
       return fallback;
     }
     const record = parsed as Record<string, unknown>;
-    const provider = isValidProvider(record.provider) ? record.provider : AIProvider.GEMINI;
-    const defaults = DEFAULT_AI_CONFIG[provider];
     return {
-      provider,
-      apiKey: typeof record.apiKey === 'string' ? record.apiKey : defaults.apiKey,
-      baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : defaults.baseUrl,
-      model:
-        typeof record.model === 'string' && record.model.trim() !== '' ? record.model : defaults.model,
+      baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : '',
+      apiKey: typeof record.apiKey === 'string' ? record.apiKey : '',
+      model: typeof record.model === 'string' ? record.model : '',
     };
   } catch (e) {
     console.error('Failed to load saved AI config:', e);
@@ -91,6 +84,7 @@ export interface UseAIChatOptions {
 export interface UseAIChatResult {
   aiConfig: AIConfig;
   saveAiConfig: (newConfig: AIConfig) => void;
+  isConfigMissing: boolean;
   isApiKeyMissing: boolean;
   isSettingsOpen: boolean;
   setIsSettingsOpen: (open: boolean) => void;
@@ -125,8 +119,18 @@ export function useAIChat(options: UseAIChatOptions = {}): UseAIChatResult {
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
 
-  const isApiKeyMissing =
-    aiConfig.provider !== AIProvider.OLLAMA && !aiConfig.apiKey?.trim();
+  const isBaseUrlValid = (() => {
+    try {
+      validateBaseUrl(aiConfig.baseUrl ?? '');
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  const isModelMissing = !aiConfig.model?.trim();
+  const isLocalEndpoint = isBaseUrlValid && isLocalBaseUrl(aiConfig.baseUrl);
+  const isApiKeyMissing = isBaseUrlValid && !isLocalEndpoint && !aiConfig.apiKey?.trim();
+  const isConfigMissing = !isBaseUrlValid || isModelMissing || isApiKeyMissing;
 
   useEffect(() => {
     return () => {
@@ -162,16 +166,25 @@ export function useAIChat(options: UseAIChatOptions = {}): UseAIChatResult {
     setAiResponse('');
   }, [stopStreaming]);
 
-  const requireApiKeyOrPrompt = useCallback(
-    (message: string): boolean => {
-      if (isApiKeyMissing) {
-        setIsSettingsOpen(true);
-        onNotifyRef.current?.(message, 'error');
-        return false;
+  const requireValidConfigOrPrompt = useCallback(
+    (includePrivacyHint = false): boolean => {
+      if (!isConfigMissing) {
+        return true;
       }
-      return true;
+      let message: string;
+      if (!isBaseUrlValid || isModelMissing) {
+        message = '请先配置 Base URL 与模型名称。';
+      } else {
+        message = '请填写远程服务 API Key。';
+      }
+      if (includePrivacyHint) {
+        message += '\n您的配置仅存储在本地浏览器中。';
+      }
+      setIsSettingsOpen(true);
+      onNotifyRef.current?.(message, 'error');
+      return false;
     },
-    [isApiKeyMissing]
+    [isConfigMissing, isBaseUrlValid, isModelMissing]
   );
 
   const runAIRequest = useCallback(
@@ -225,9 +238,14 @@ export function useAIChat(options: UseAIChatOptions = {}): UseAIChatResult {
         ) {
           return;
         }
-        if (e instanceof AIServiceError && e.code === 'MISSING_API_KEY') {
+        if (
+          e instanceof AIServiceError &&
+          (e.code === 'MISSING_API_KEY' ||
+            e.code === 'INVALID_BASE_URL' ||
+            e.code === 'INVALID_MODEL')
+        ) {
           setIsSettingsOpen(true);
-          setAiResponse('请配置 API Key。');
+          setAiResponse(e.message);
         } else if (e instanceof AIServiceError) {
           setAiResponse(e.message);
         } else {
@@ -251,11 +269,7 @@ export function useAIChat(options: UseAIChatOptions = {}): UseAIChatResult {
       secTree: BPlusTree,
       ddlSql: string
     ) => {
-      if (
-        !requireApiKeyOrPrompt(
-          '请先配置您的 API Key 以使用 AI 功能。\n您的 Key 仅存储在本地浏览器中。'
-        )
-      ) {
+      if (!requireValidConfigOrPrompt(true)) {
         return;
       }
 
@@ -293,7 +307,7 @@ export function useAIChat(options: UseAIChatOptions = {}): UseAIChatResult {
         '请求出错，请检查设置中的 API 配置是否正确。'
       );
     },
-    [requireApiKeyOrPrompt, runAIRequest]
+    [requireValidConfigOrPrompt, runAIRequest]
   );
 
   const explainLeafNode = useCallback(
@@ -301,7 +315,7 @@ export function useAIChat(options: UseAIChatOptions = {}): UseAIChatResult {
       if (!nodeAttrs?.isLeaf) {
         return;
       }
-      if (!requireApiKeyOrPrompt('请先配置您的 API Key 以使用 AI 功能。')) {
+      if (!requireValidConfigOrPrompt(false)) {
         return;
       }
 
@@ -347,12 +361,13 @@ export function useAIChat(options: UseAIChatOptions = {}): UseAIChatResult {
         '无法分析该节点。请检查 API 配置。'
       );
     },
-    [requireApiKeyOrPrompt, runAIRequest]
+    [requireValidConfigOrPrompt, runAIRequest]
   );
 
   return {
     aiConfig,
     saveAiConfig,
+    isConfigMissing,
     isApiKeyMissing,
     isSettingsOpen,
     setIsSettingsOpen,

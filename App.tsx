@@ -34,6 +34,15 @@ function App() {
   const openAiPanel = useCallback(() => setIsAiOpen(true), []);
   const ai = useAIChat({ onNotify: pushToast, onOpenPanel: openAiPanel });
   const ddlSql = useMemo(() => generateDdlSql(trees.data), [trees.data]);
+  const endpointLabel = useMemo(() => {
+    const raw = ai.aiConfig.baseUrl.trim();
+    if (!raw) return 'OpenAI Compatible';
+    try {
+      return new URL(raw).host || 'OpenAI Compatible';
+    } catch {
+      return 'OpenAI Compatible';
+    }
+  }, [ai.aiConfig.baseUrl]);
 
   const clearQueryHighlight = useCallback(() => {
     setHighlight(EMPTY_HIGHLIGHT_STATE);
@@ -142,8 +151,12 @@ function App() {
 
         <div className="flex items-center gap-2">
           <div className="hidden xl:flex flex-col items-end mr-1">
-            <span className="text-xs font-medium text-gray-600 dark:text-slate-300">{ai.aiConfig.provider}</span>
-            <span className="text-[10px] text-gray-400 dark:text-slate-500 max-w-[110px] truncate">{ai.aiConfig.model}</span>
+            <span className="text-xs font-medium text-gray-600 dark:text-slate-300 max-w-[160px] truncate">
+              {ai.aiConfig.model || '未配置模型'}
+            </span>
+            <span className="text-[10px] text-gray-400 dark:text-slate-500 max-w-[160px] truncate">
+              OpenAI Compatible
+            </span>
           </div>
           <button
             type="button"
@@ -177,7 +190,7 @@ function App() {
             aria-label="AI 设置"
             title="AI 设置"
             className={`p-2 rounded-lg transition-all ${
-              ai.isApiKeyMissing
+              ai.isConfigMissing
                 ? 'text-red-500 dark:text-red-400 bg-red-50 dark:bg-red-950/60 animate-pulse'
                 : 'text-gray-500 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-slate-800'
             }`}
@@ -225,7 +238,7 @@ function App() {
         <AiTutorPanel
           isOpen={isAiOpen} onClose={handleCloseAi} viewMode={viewMode}
           aiResponse={ai.aiResponse} isThinking={ai.isThinking} isStreaming={ai.isStreaming}
-          isApiKeyMissing={ai.isApiKeyMissing} providerLabel={ai.aiConfig.provider} modelLabel={ai.aiConfig.model}
+          isConfigMissing={ai.isConfigMissing} endpointLabel={endpointLabel} modelLabel={ai.aiConfig.model || '未配置模型'}
           onAskAI={handleAskAI} onQuickAsk={handleQuickAsk} onStop={ai.stopStreaming}
           onOpenSettings={handleOpenSettings} onClear={ai.clearResponse}
         />
