@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { X, Settings as SettingsIcon, Save, ShieldCheck } from 'lucide-react';
 import { AIConfig, AIProvider, DEFAULT_AI_CONFIG } from '../types';
 import { AIServiceError, validateBaseUrl } from '../services/aiService';
@@ -12,6 +12,7 @@ interface SettingsModalProps {
 
 const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, config, onSave }) => {
   const [localConfig, setLocalConfig] = useState<AIConfig>(config);
+  const titleId = useId();
   const [draftsByProvider, setDraftsByProvider] = useState<Partial<Record<AIProvider, AIConfig>>>({
     [config.provider]: config,
   });
@@ -25,6 +26,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, config, 
     }
   }, [isOpen, config]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const updateLocalConfig = (next: AIConfig) => {
@@ -34,6 +46,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, config, 
       [next.provider]: next,
     }));
     setValidationError(null);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    handleSave();
   };
 
   const handleProviderChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
@@ -78,23 +95,36 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, config, 
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="bg-white rounded-xl shadow-2xl w-full max-w-md overflow-hidden animate-[fadeIn_0.2s_ease-out]">
+    <div
+      className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+      onClick={e => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="bg-white rounded-xl shadow-2xl w-full max-w-md overflow-hidden animate-[fadeIn_0.2s_ease-out]"
+      >
         <div className="flex justify-between items-center p-4 border-b border-gray-100 bg-gray-50">
           <div className="flex items-center gap-2">
             <SettingsIcon className="w-5 h-5 text-indigo-600" />
-            <h2 className="font-semibold text-gray-800">AI 设置 (Setup AI)</h2>
+            <h2 id={titleId} className="font-semibold text-gray-800">AI 设置 (Setup AI)</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭设置"
+            aria-label="关闭设置弹窗"
             className="text-gray-400 hover:text-gray-600"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
+        <form onSubmit={handleSubmit}>
         <div className="p-6 space-y-4">
           <div className="bg-blue-50 text-blue-800 p-3 rounded-lg text-xs flex items-start gap-2 border border-blue-100">
             <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
@@ -196,14 +226,14 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, config, 
             取消
           </button>
           <button
-            type="button"
-            onClick={handleSave}
+            type="submit"
             className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors text-sm font-medium shadow-sm"
           >
             <Save className="w-4 h-4" />
             保存并在本地缓存
           </button>
         </div>
+        </form>
       </div>
     </div>
   );

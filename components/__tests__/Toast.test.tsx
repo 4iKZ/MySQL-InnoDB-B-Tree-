@@ -9,12 +9,14 @@ afterEach(() => {
 });
 
 describe('Toast', () => {
-  it('当列表为空时不渲染任何内容', () => {
+  it('当列表为空时保留常驻 live region 容器且无提示项', () => {
     const { container } = render(<Toast toasts={[]} onDismiss={vi.fn()} />);
-    expect(container).toBeEmptyDOMElement();
+    expect(container.firstChild).toBeInTheDocument();
+    expect(screen.queryAllByRole('status')).toHaveLength(0);
+    expect(screen.queryAllByRole('alert')).toHaveLength(0);
   });
 
-  it('渲染 info 与 error 样式提示并响应关闭操作', () => {
+  it('渲染 info 与 error 样式及无障碍角色并响应关闭操作', () => {
     const onDismiss = vi.fn();
     const items: ToastItem[] = [
       { id: 'info-1', message: '已保存配置', variant: 'info' },
@@ -23,12 +25,12 @@ describe('Toast', () => {
 
     render(<Toast toasts={items} onDismiss={onDismiss} />);
 
-    const statuses = screen.getAllByRole('status');
-    expect(statuses).toHaveLength(2);
-    expect(statuses[0]).toHaveTextContent('已保存配置');
-    expect(statuses[0]).toHaveClass('bg-slate-50', 'text-slate-800');
-    expect(statuses[1]).toHaveTextContent('ID 必须唯一。');
-    expect(statuses[1]).toHaveClass('bg-red-50', 'text-red-800');
+    const infoToast = screen.getByRole('status');
+    const errorToast = screen.getByRole('alert');
+    expect(infoToast).toHaveTextContent('已保存配置');
+    expect(infoToast).toHaveClass('bg-slate-50', 'text-slate-800');
+    expect(errorToast).toHaveTextContent('ID 必须唯一。');
+    expect(errorToast).toHaveClass('bg-red-50', 'text-red-800');
 
     const closeButtons = screen.getAllByRole('button', { name: '关闭提示' });
     fireEvent.click(closeButtons[1]);
