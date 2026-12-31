@@ -1,12 +1,88 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { BPlusTree } from './utils/bPlusTreeLogic';
 import { TableRow, AIConfig, DEFAULT_AI_CONFIG, AIProvider } from './types';
 import TreeVisualizer from './components/TreeVisualizer';
 import DataTable from './components/DataTable';
 import SettingsModal from './components/SettingsModal';
 import Toast, { ToastItem, ToastVariant } from './components/Toast';
-import { AIService } from './services/aiService';
+import { AIService, AIServiceError } from './services/aiService';
 import { Bot, Settings, Info, Sparkles, MousePointerClick, Layers, FileCode, Database } from 'lucide-react';
+
+const AI_CONFIG_STORAGE_KEY = 'innodb_viz_ai_config';
+const MAX_CONTEXT_JSON_LENGTH = 12_000;
+
+const CLUSTERED_SYSTEM_INSTRUCTION =
+    '你是一个精通 MySQL InnoDB 数据库内核的专家。请结合提供的聚簇索引（Clustered Index，主键 ID）B+ 树 JSON 数据，使用通俗易懂的中文向用户解释根节点、非叶子节点与叶子节点的关系，说明为什么叶子节点保存完整行数据以及 B+ 树如何减少 IO 并支持范围查询，并结合数据中的具体 ID 举例。';
+
+const SECONDARY_SYSTEM_INSTRUCTION =
+    '你是一个精通 MySQL InnoDB 数据库内核的专家。请结合提供的非聚簇索引（Secondary Index，Age）B+ 树 JSON 数据，使用通俗易懂的中文向用户解释根节点、非叶子节点与叶子节点的关系，说明为什么叶子节点只保存索引键和主键 ID、什么是回表查询（Row Lookup），并结合数据中的具体 Age 和 ID 举例。';
+
+const DDL_SYSTEM_INSTRUCTION =
+    '你是一个精通 MySQL InnoDB 数据库内核的专家。请根据提供的 SQL（CREATE TABLE、CREATE INDEX 与 INSERT 语句），使用通俗易懂的中文解释表定义、聚簇索引与辅助索引在 InnoDB 中的存储方式及作用，并结合语句中的字段与数据举例说明。';
+
+const isValidProvider = (value: unknown): value is AIProvider =>
+    typeof value === 'string' && Object.values(AIProvider).includes(value as AIProvider);
+
+const loadSavedConfig = (): AIConfig => {
+    const fallback = DEFAULT_AI_CONFIG[AIProvider.GEMINI];
+    try {
+        const savedConfig = localStorage.getItem(AI_CONFIG_STORAGE_KEY);
+        if (!savedConfig) return fallback;
+        const parsed: unknown = JSON.parse(savedConfig);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return fallback;
+        }
+        const record = parsed as Record<string, unknown>;
+        const provider = isValidProvider(record.provider) ? record.provider : AIProvider.GEMINI;
+        const defaults = DEFAULT_AI_CONFIG[provider];
+        return {
+            provider,
+            apiKey: typeof record.apiKey === 'string' ? record.apiKey : defaults.apiKey,
+            baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : defaults.baseUrl,
+            model: typeof record.model === 'string' && record.model.trim() !== '' ? record.model : defaults.model,
+        };
+    } catch (e) {
+        console.error('Failed to load saved AI config:', e);
+        return fallback;
+    }
+};
+
+const escapeSqlString = (value: string): string =>
+    value
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "''")
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
+
+const generateDdlSql = (rows: TableRow[]): string => `-- 创建用户表 (聚簇索引结构由 PRIMARY KEY 决定)
+CREATE TABLE users (
+    id INT NOT NULL,
+    name VARCHAR(255),
+    age INT,
+    PRIMARY KEY (id)  -- 聚簇索引 (Clustered Index)
+) ENGINE=InnoDB;
+
+-- 创建辅助索引 (B+树叶子节点存储 age 和 id)
+CREATE INDEX idx_age ON users(age); -- 非聚簇索引 (Secondary Index)
+
+-- 当前数据插入语句:
+${rows.map(r => `INSERT INTO users (id, name, age) VALUES (${r.id}, '${escapeSqlString(r.name)}', ${r.age});`).join('\n')}
+`;
+
+const serializeWithLimit = (value: unknown, maxLength = MAX_CONTEXT_JSON_LENGTH): string => {
+    const compact = JSON.stringify(value, (key, val) => {
+        if (key === 'next') {
+            return val ? { id: val.id, isLeaf: val.isLeaf } : null;
+        }
+        if (key === 'parent') {
+            return undefined; // Ignore parent reference to avoid circular references
+        }
+        return val;
+    });
+    if (!compact) return '';
+    if (compact.length <= maxLength) return compact;
+    return `${compact.slice(0, maxLength)}...(已截断，原始长度 ${compact.length} 字符)`;
+};
 
 const INITIAL_DATA: TableRow[] = [
     { id: 5, name: 'Alice', age: 25 },
@@ -23,30 +99,36 @@ function App() {
     // Two trees: one for PK (ID), one for Secondary (Age)
     const pkTree = useMemo(() => BPlusTree.fromRows(data, r => r.id, { uniqueKeys: true }), [data]);
     const secTree = useMemo(() => BPlusTree.fromRows(data, r => r.age, { uniqueKeys: false }), [data]);
+    const ddlSql = useMemo(() => generateDdlSql(data), [data]);
 
     // AI State
-    const [aiConfig, setAiConfig] = useState<AIConfig>(DEFAULT_AI_CONFIG[AIProvider.GEMINI]);
+    const [aiConfig, setAiConfig] = useState<AIConfig>(() => loadSavedConfig());
     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
     const [aiResponse, setAiResponse] = useState<string>('');
     const [isThinking, setIsThinking] = useState(false);
     const [toasts, setToasts] = useState<ToastItem[]>([]);
+    const abortControllerRef = useRef<AbortController | null>(null);
+    const requestIdRef = useRef(0);
 
-    // Load AI Config from LocalStorage on mount
+    const isApiKeyMissing =
+        aiConfig.provider !== AIProvider.OLLAMA && !aiConfig.apiKey?.trim();
+
     useEffect(() => {
-        const savedConfig = localStorage.getItem('innodb_viz_ai_config');
-        if (savedConfig) {
-            try {
-                setAiConfig(JSON.parse(savedConfig));
-            } catch (e) {
-                console.error("Failed to parse saved AI config");
-            }
-        }
+        return () => {
+            requestIdRef.current += 1;
+            abortControllerRef.current?.abort();
+        };
     }, []);
 
     const saveAiConfig = (newConfig: AIConfig) => {
         setAiConfig(newConfig);
-        localStorage.setItem('innodb_viz_ai_config', JSON.stringify(newConfig));
         setIsSettingsOpen(false);
+        try {
+            localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(newConfig));
+        } catch (e) {
+            console.error('Failed to save AI config:', e);
+            pushToast('配置已应用，但保存到本地存储失败（存储不可用或空间已满）。', 'error');
+        }
     };
 
     const dismissToast = (id: string) => {
@@ -62,7 +144,7 @@ function App() {
     };
 
     const requireApiKeyOrPrompt = (message: string) => {
-        if (aiConfig.provider !== AIProvider.OLLAMA && (!aiConfig.apiKey || aiConfig.apiKey.trim() === '')) {
+        if (isApiKeyMissing) {
             setIsSettingsOpen(true);
             pushToast(message, 'error');
             return false;
@@ -86,48 +168,83 @@ function App() {
         setData(data.filter(r => r.id !== id));
     };
 
+    const runAIRequest = async (
+        prompt: string,
+        contextData: string,
+        systemInstruction: string,
+        loadingMessage: string,
+        fallbackErrorMessage: string
+    ) => {
+        abortControllerRef.current?.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        const requestId = ++requestIdRef.current;
+
+        setIsThinking(true);
+        setAiResponse(loadingMessage);
+
+        try {
+            const service = new AIService(aiConfig);
+            const answer = await service.generateExplanation(prompt, contextData, {
+                signal: controller.signal,
+                systemInstruction,
+            });
+            if (controller.signal.aborted || requestIdRef.current !== requestId) {
+                return;
+            }
+            setAiResponse(answer);
+        } catch (e: unknown) {
+            if (
+                controller.signal.aborted ||
+                requestIdRef.current !== requestId ||
+                (e instanceof AIServiceError && e.code === 'ABORTED')
+            ) {
+                return;
+            }
+            if (e instanceof AIServiceError && e.code === 'MISSING_API_KEY') {
+                setIsSettingsOpen(true);
+                setAiResponse('请配置 API Key。');
+            } else if (e instanceof AIServiceError) {
+                setAiResponse(e.message);
+            } else {
+                setAiResponse(fallbackErrorMessage);
+            }
+        } finally {
+            if (requestIdRef.current === requestId) {
+                abortControllerRef.current = null;
+                setIsThinking(false);
+            }
+        }
+    };
+
     const handleAskAI = async () => {
         // 1. Check if Key exists locally
         if (!requireApiKeyOrPrompt('请先配置您的 API Key 以使用 AI 功能。\n您的 Key 仅存储在本地浏览器中。')) return;
 
-        setIsThinking(true);
-        setAiResponse('');
+        if (viewMode === 'ddl') {
+            await runAIRequest(
+                '请解释一下以下 CREATE TABLE、CREATE INDEX 和 INSERT 语句的含义，以及它们在 MySQL InnoDB 中是如何工作的。',
+                ddlSql,
+                DDL_SYSTEM_INSTRUCTION,
+                '',
+                '请求出错，请检查设置中的 API 配置是否正确。'
+            );
+            return;
+        }
 
         const isPrimary = viewMode === 'clustered';
         const activeTree = isPrimary ? pkTree : secTree;
+        const treeJson = serializeWithLimit(activeTree.root);
+        const contextStr = `当前查看的是: ${isPrimary ? '聚簇索引 (Clustered Index, Key=ID)' : '非聚簇索引 (Secondary Index, Key=Age)'}\nTree Structure (compact JSON):\n${treeJson}`;
+        const prompt = '请解释当前的B+树结构，指出根节点是什么，叶子节点有哪些，以及它们是如何链接的。特别说明一下这种索引类型的特点。';
 
-        try {
-            const service = new AIService(aiConfig);
-            const treeJson = JSON.stringify(activeTree.root, (key, value) => {
-                if (key === 'next') {
-                    return value ? { id: value.id, isLeaf: value.isLeaf } : null;
-                }
-                if (key === 'parent') {
-                    return undefined; // Ignore parent reference to avoid circular references
-                }
-                return value;
-            }, 2);
-
-            const contextStr = viewMode === 'ddl'
-                ? "当前用户正在查看 DDL 语句页面。"
-                : `当前查看的是: ${isPrimary ? '聚簇索引 (Clustered Index, Key=ID)' : '非聚簇索引 (Secondary Index, Key=Age)'}\nTree Structure:\n${treeJson}`;
-
-            const prompt = viewMode === 'ddl'
-                ? "请解释一下页面上展示的 CREATE TABLE 和 CREATE INDEX 语句的含义，以及它们在 MySQL InnoDB 中是如何工作的。"
-                : "请解释当前的B+树结构，指出根节点是什么，叶子节点有哪些，以及它们是如何链接的。特别说明一下这种索引类型的特点。";
-
-            const answer = await service.generateExplanation(prompt, contextStr);
-            setAiResponse(answer);
-        } catch (e: any) {
-            if (e.message === "MISSING_API_KEY") {
-                setIsSettingsOpen(true);
-                setAiResponse("请配置 API Key。");
-            } else {
-                setAiResponse("请求出错，请检查设置中的 API Key 配置是否正确。");
-            }
-        } finally {
-            setIsThinking(false);
-        }
+        await runAIRequest(
+            prompt,
+            contextStr,
+            isPrimary ? CLUSTERED_SYSTEM_INSTRUCTION : SECONDARY_SYSTEM_INSTRUCTION,
+            '',
+            '请求出错，请检查设置中的 API 配置是否正确。'
+        );
     };
 
     const handleNodeClick = async (nodeAttrs: any) => {
@@ -135,15 +252,9 @@ function App() {
             // 1. Check if Key exists locally
             if (!requireApiKeyOrPrompt('请先配置您的 API Key 以使用 AI 功能。')) return;
 
-            setIsThinking(true);
-            setAiResponse("正在分析选中的叶子节点数据...");
-
-            try {
-                const service = new AIService(aiConfig);
-                const nodeDataStr = JSON.stringify(nodeAttrs, null, 2);
-                const isPrimary = nodeAttrs.indexType === 'primary';
-
-                const prompt = `
+            const nodeDataStr = serializeWithLimit(nodeAttrs);
+            const isPrimary = nodeAttrs.indexType === 'primary';
+            const prompt = `
               用户点击了 ${isPrimary ? '聚簇索引 (Primary Key)' : '非聚簇索引 (Secondary Index)'} 的一个叶子节点。
               数据: ${nodeAttrs.keys.join(', ')}
               
@@ -153,18 +264,13 @@ function App() {
               3. 这种结构对查询性能的影响。
             `;
 
-                const answer = await service.generateExplanation(prompt, `选中的叶子节点详情:\n${nodeDataStr}`);
-                setAiResponse(answer);
-            } catch (e: any) {
-                if (e.message === "MISSING_API_KEY") {
-                    setIsSettingsOpen(true);
-                    setAiResponse("请配置 API Key。");
-                } else {
-                    setAiResponse("无法分析该节点。请检查 API 配置。");
-                }
-            } finally {
-                setIsThinking(false);
-            }
+            await runAIRequest(
+                prompt,
+                `选中的叶子节点详情:\n${nodeDataStr}`,
+                isPrimary ? CLUSTERED_SYSTEM_INSTRUCTION : SECONDARY_SYSTEM_INSTRUCTION,
+                '正在分析选中的叶子节点数据...',
+                '无法分析该节点。请检查 API 配置。'
+            );
         }
     };
 
@@ -215,7 +321,7 @@ function App() {
                     </div>
                     <button
                         onClick={() => setIsSettingsOpen(true)}
-                        className={`p-2 rounded-lg transition-all ${(!aiConfig.apiKey && aiConfig.provider !== 'OLLAMA') ? 'text-red-500 bg-red-50 animate-pulse' : 'text-gray-500 hover:text-indigo-600 hover:bg-indigo-50'}`}
+                        className={`p-2 rounded-lg transition-all ${isApiKeyMissing ? 'text-red-500 bg-red-50 animate-pulse' : 'text-gray-500 hover:text-indigo-600 hover:bg-indigo-50'}`}
                         title="AI 设置"
                     >
                         <Settings className="w-5 h-5" />
@@ -258,7 +364,7 @@ function App() {
                             )}
                             {isThinking ? "思考中..." : "开始分析"}
                         </button>
-                        {(!aiConfig.apiKey && aiConfig.provider !== 'OLLAMA') && (
+                        {isApiKeyMissing && (
                             <p className="text-[10px] text-center mt-2 text-red-200 bg-red-900/20 py-1 rounded">
                                 * 请点击右上角设置 API Key
                             </p>
@@ -302,20 +408,7 @@ function App() {
                                 <span className="ml-4 text-xs font-mono text-gray-400">schema.sql</span>
                             </div>
                             <div className="p-6 bg-[#1e1e1e] text-gray-300 font-mono text-sm overflow-auto">
-                                <pre>{`-- 创建用户表 (聚簇索引结构由 PRIMARY KEY 决定)
-CREATE TABLE users (
-    id INT NOT NULL,
-    name VARCHAR(255),
-    age INT,
-    PRIMARY KEY (id)  -- 聚簇索引 (Clustered Index)
-) ENGINE=InnoDB;
-
--- 创建辅助索引 (B+树叶子节点存储 age 和 id)
-CREATE INDEX idx_age ON users(age); -- 非聚簇索引 (Secondary Index)
-
--- 当前数据插入语句:
-${data.map(r => `INSERT INTO users (id, name, age) VALUES (${r.id}, '${r.name}', ${r.age});`).join('\n')}
-`}</pre>
+                                <pre>{ddlSql}</pre>
                             </div>
                         </div>
                     ) : (

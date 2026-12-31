@@ -283,7 +283,7 @@ const TreeVisualizer: React.FC<TreeVisualizerProps> = ({ root, onNodeClick, inde
                    <g
                      key={`node-${i}`}
                      transform={`translate(${node.x},${node.y})`}
-                     onClick={(e) => { e.stopPropagation(); handleNodeClick(node); }}
+                     onClick={(e) => { if (e.defaultPrevented) return; e.stopPropagation(); handleNodeClick(node); }}
                      className="cursor-pointer hover:opacity-90 transition-opacity"
                    >
                      {/* Node Container */}
