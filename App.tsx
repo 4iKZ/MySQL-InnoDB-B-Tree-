@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { BPlusTree } from './utils/bPlusTreeLogic';
 import { TableRow, AIConfig, DEFAULT_AI_CONFIG, AIProvider } from './types';
 import TreeVisualizer from './components/TreeVisualizer';
@@ -13,6 +13,8 @@ const INITIAL_DATA: TableRow[] = [
     { id: 10, name: 'Bob', age: 30 },
     { id: 15, name: 'Charlie', age: 22 },
 ];
+
+const MAX_TOASTS = 4;
 
 type ViewMode = 'clustered' | 'secondary' | 'ddl';
 
@@ -30,6 +32,7 @@ function App() {
     const [aiResponse, setAiResponse] = useState<string>('');
     const [isThinking, setIsThinking] = useState(false);
     const [toasts, setToasts] = useState<ToastItem[]>([]);
+    const toastTimersRef = useRef<Map<string, number>>(new Map());
 
     // Load AI Config from LocalStorage on mount
     useEffect(() => {
@@ -49,17 +52,46 @@ function App() {
         setIsSettingsOpen(false);
     };
 
-    const dismissToast = (id: string) => {
+    const dismissToast = useCallback((id: string) => {
+        const timerId = toastTimersRef.current.get(id);
+        if (timerId !== undefined) {
+            window.clearTimeout(timerId);
+            toastTimersRef.current.delete(id);
+        }
         setToasts(current => current.filter(t => t.id !== id));
-    };
+    }, []);
 
-    const pushToast = (message: string, variant: ToastVariant = 'info') => {
+    const pushToast = useCallback((message: string, variant: ToastVariant = 'info') => {
         const id = `${Date.now()}_${Math.random().toString(16).slice(2)}`;
-        setToasts(current => [...current, { id, message, variant }]);
-        window.setTimeout(() => {
+        setToasts(current => {
+            const next = [...current, { id, message, variant }];
+            return next.length > MAX_TOASTS ? next.slice(next.length - MAX_TOASTS) : next;
+        });
+        const timerId = window.setTimeout(() => {
             dismissToast(id);
         }, 4500);
-    };
+        toastTimersRef.current.set(id, timerId);
+    }, [dismissToast]);
+
+    // Clear timers for evicted toasts (e.g. when exceeding MAX_TOASTS)
+    useEffect(() => {
+        const activeIds = new Set(toasts.map(t => t.id));
+        toastTimersRef.current.forEach((timerId, id) => {
+            if (!activeIds.has(id)) {
+                window.clearTimeout(timerId);
+                toastTimersRef.current.delete(id);
+            }
+        });
+    }, [toasts]);
+
+    // Clear all pending toast timers on unmount
+    useEffect(() => {
+        const timers = toastTimersRef.current;
+        return () => {
+            timers.forEach(timerId => window.clearTimeout(timerId));
+            timers.clear();
+        };
+    }, []);
 
     const requireApiKeyOrPrompt = (message: string) => {
         if (aiConfig.provider !== AIProvider.OLLAMA && (!aiConfig.apiKey || aiConfig.apiKey.trim() === '')) {
@@ -70,21 +102,18 @@ function App() {
         return true;
     };
 
-    const handleAddRow = (row: TableRow) => {
+    const handleAddRow = useCallback((row: TableRow): boolean => {
         if (data.some(r => r.id === row.id)) {
             pushToast('ID 必须唯一。', 'error');
-            return;
+            return false;
         }
-        // Simple check for unique age to keep visualization clean
-        if (data.some(r => r.age === row.age)) {
-            // Logic to handle duplicate ages if needed
-        }
-        setData([...data, row]);
-    };
+        setData(prev => (prev.some(r => r.id === row.id) ? prev : [...prev, row]));
+        return true;
+    }, [data, pushToast]);
 
-    const handleDeleteRow = (id: number) => {
-        setData(data.filter(r => r.id !== id));
-    };
+    const handleDeleteRow = useCallback((id: number) => {
+        setData(prev => prev.filter(r => r.id !== id));
+    }, []);
 
     const handleAskAI = async () => {
         // 1. Check if Key exists locally
@@ -169,7 +198,7 @@ function App() {
     };
 
     return (
-        <div className="min-h-screen flex flex-col text-gray-800 font-sans">
+        <div className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col text-gray-800 font-sans">
             <Toast toasts={toasts} onDismiss={dismissToast} />
             {/* Header */}
             <header className="bg-white border-b border-gray-200 px-6 py-4 flex justify-between items-center shadow-sm z-10 sticky top-0">
@@ -224,15 +253,17 @@ function App() {
             </header>
 
             {/* Main Content */}
-            <main className="flex-1 overflow-hidden flex flex-col lg:flex-row bg-slate-50/50">
+            <main className="flex-1 min-h-0 overflow-hidden flex flex-col lg:flex-row bg-slate-50/50">
 
                 {/* Left Sidebar: Data & Controls */}
-                <aside className="w-full lg:w-80 bg-white p-4 border-r border-gray-200 overflow-y-auto shrink-0 flex flex-col gap-4 shadow-[4px_0_24px_rgba(0,0,0,0.02)] z-0">
-                    <DataTable
-                        data={data}
-                        onAdd={handleAddRow}
-                        onDelete={handleDeleteRow}
-                    />
+                <aside className="w-full lg:w-80 bg-white p-4 border-r border-gray-200 lg:h-full lg:min-h-0 overflow-y-auto shrink-0 flex flex-col gap-4 shadow-[4px_0_24px_rgba(0,0,0,0.02)] z-0">
+                    <div className="max-h-[420px] lg:max-h-[48%] min-h-[260px] flex flex-col shrink-0">
+                        <DataTable
+                            data={data}
+                            onAdd={handleAddRow}
+                            onDelete={handleDeleteRow}
+                        />
+                    </div>
 
                     <div className="bg-gradient-to-br from-indigo-600 to-violet-600 rounded-xl p-5 text-white shadow-lg ring-1 ring-black/5">
                         <div className="flex items-start gap-3 mb-4">
@@ -289,10 +320,10 @@ function App() {
                 </aside>
 
                 {/* Right Area: Content Switcher */}
-                <section className="flex-1 p-4 lg:p-8 overflow-hidden flex flex-col bg-slate-50 relative">
+                <section className="flex-1 min-h-0 p-4 lg:p-8 overflow-hidden flex flex-col bg-slate-50 relative">
 
                     {viewMode === 'ddl' ? (
-                        <div className="w-full max-w-4xl mx-auto bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+                        <div className="w-full max-w-4xl mx-auto bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden flex flex-col max-h-full">
                             <div className="bg-gray-800 px-4 py-3 border-b border-gray-700 flex items-center gap-2">
                                 <div className="flex gap-1.5">
                                     <div className="w-3 h-3 rounded-full bg-red-500"></div>
@@ -320,12 +351,13 @@ ${data.map(r => `INSERT INTO users (id, name, age) VALUES (${r.id}, '${r.name}',
                         </div>
                     ) : (
                         <>
-                            <div className="flex-1 min-h-[400px]">
-                                {viewMode === 'clustered' ? (
-                                    <TreeVisualizer root={pkTree.root} onNodeClick={handleNodeClick} indexType="primary" />
-                                ) : (
-                                    <TreeVisualizer root={secTree.root} onNodeClick={handleNodeClick} indexType="secondary" />
-                                )}
+                            <div className="flex-1 min-h-[400px] lg:min-h-0">
+                                <TreeVisualizer
+                                    key={viewMode}
+                                    root={viewMode === 'clustered' ? pkTree.root : secTree.root}
+                                    onNodeClick={handleNodeClick}
+                                    indexType={viewMode === 'clustered' ? 'primary' : 'secondary'}
+                                />
                             </div>
 
                             <div className="mt-6 flex gap-8 justify-center text-sm text-gray-500 bg-white py-3 px-6 rounded-full shadow-sm border border-gray-100 mx-auto w-fit">
