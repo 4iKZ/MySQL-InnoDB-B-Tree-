@@ -10,6 +10,36 @@ export interface SecondaryLeafEntry {
   pk: number;
 }
 
+export type OrderOption = 3 | 4 | 5;
+export type DisplayDensity = 'detail' | 'compact';
+export type ThemeMode = 'light' | 'dark';
+export type TreeMutationKind = 'insert' | 'delete' | 'split' | 'borrow' | 'merge';
+
+export interface TreeMutationEvent {
+  kind: TreeMutationKind;
+  nodeIds: string[];
+  keys: number[];
+  summary: string;
+}
+
+export interface TreeStats {
+  order: number;
+  height: number;
+  totalPages: number;
+  leafPages: number;
+  internalPages: number;
+  totalKeys: number;
+  avgFillFactor: number; // 0 ~ 1
+}
+
+export interface SearchTraceStep {
+  tree: 'primary' | 'secondary';
+  nodeId: string;
+  message: string;
+  matchedKeys?: number[];
+  isBackToTable?: boolean;
+}
+
 export interface BPlusTreeNode {
   keys: number[]; // The index keys (IDs or Ages)
   children: BPlusTreeNode[]; // Pointers to child nodes (for internal nodes)
@@ -40,6 +70,20 @@ export interface SearchResult {
   pageIOs: number;
   backToTableIOs: number;
   steps: string[];
+  primaryVisitedNodeIds?: string[];
+  secondaryVisitedNodeIds?: string[];
+  traceSteps?: SearchTraceStep[];
+  coveringIndexEligible?: boolean;
+}
+
+export interface PresetScenario {
+  id: 'sequential-15' | 'duplicate-age-split' | 'three-level-merge';
+  name: string;
+  description: string;
+  recommendedOrder?: OrderOption;
+  recommendedView?: 'clustered' | 'secondary';
+  hint?: string;
+  rows: TableRow[];
 }
 
 // AI Configuration Types

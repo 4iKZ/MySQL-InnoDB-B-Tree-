@@ -1,9 +1,12 @@
 import {
   BPlusTreeNode,
   SearchResult,
+  SearchTraceStep,
   SecondaryLeafEntry,
   SerializableBPlusTreeNode,
   TableRow,
+  TreeMutationEvent,
+  TreeStats,
 } from '../types';
 
 const DEFAULT_ORDER = 4;
@@ -12,6 +15,11 @@ export type KeySelector = (row: TableRow) => number;
 export interface BPlusTreeOptions {
   uniqueKeys?: boolean;
   order?: number;
+}
+
+export interface TreeMutationResult {
+  mutated: boolean;
+  events: TreeMutationEvent[];
 }
 
 interface CompositeKey {
@@ -117,9 +125,60 @@ export class BPlusTree {
     return copy;
   }
 
+  // ==================== STATS ====================
+
+  getStats(): TreeStats {
+    let height = 0;
+    let totalPages = 0;
+    let leafPages = 0;
+    let internalPages = 0;
+    let totalKeys = 0;
+
+    const visit = (node: BPlusTreeNode, depth: number): void => {
+      totalPages += 1;
+      totalKeys += node.keys.length;
+      if (depth > height) {
+        height = depth;
+      }
+      if (node.isLeaf) {
+        leafPages += 1;
+        return;
+      }
+      internalPages += 1;
+      for (const child of node.children) {
+        visit(child, depth + 1);
+      }
+    };
+
+    visit(this.root, 1);
+
+    const maxCapacity = totalPages * (this.order - 1);
+    const avgFillFactor = totalKeys === 0 || maxCapacity === 0 ? 0 : totalKeys / maxCapacity;
+
+    return {
+      order: this.order,
+      height,
+      totalPages,
+      leafPages,
+      internalPages,
+      totalKeys,
+      avgFillFactor,
+    };
+  }
+
   // ==================== INSERT OPERATIONS (BOTTOM-UP) ====================
 
   insert(row: TableRow): void {
+    this.insertInternal(row);
+  }
+
+  insertWithEvents(row: TableRow): TreeMutationResult {
+    const events: TreeMutationEvent[] = [];
+    const mutated = this.insertInternal(row, events);
+    return { mutated, events };
+  }
+
+  private insertInternal(row: TableRow, events?: TreeMutationEvent[]): boolean {
     const key = this.keySelector(row);
     assertFiniteKey(key, 'key');
     if (!this.uniqueKeys) {
@@ -133,16 +192,29 @@ export class BPlusTree {
     if (insertIdx < leaf.keys.length && leaf.keys[insertIdx] === key) {
       if (this.uniqueKeys || (leaf.data[insertIdx]?.[0]?.id === row.id)) {
         leaf.data[insertIdx] = [row];
-        return;
+        events?.push({
+          kind: 'insert',
+          nodeIds: [leaf.id],
+          keys: [key],
+          summary: `原地更新叶子页 ${leaf.id} 中的键 ${key}`,
+        });
+        return true;
       }
     }
 
     leaf.keys.splice(insertIdx, 0, key);
     leaf.data.splice(insertIdx, 0, [row]);
+    events?.push({
+      kind: 'insert',
+      nodeIds: [leaf.id],
+      keys: [key],
+      summary: `向叶子页 ${leaf.id} 插入键 ${key}`,
+    });
 
     if (leaf.keys.length > this.order - 1) {
-      this.splitLeafAndPropagate(leaf);
+      this.splitLeafAndPropagate(leaf, events);
     }
+    return true;
   }
 
   private findSlotIndexInLeaf(leaf: BPlusTreeNode, key: number, pk: number): number {
@@ -159,7 +231,7 @@ export class BPlusTree {
     return i;
   }
 
-  private splitLeafAndPropagate(leaf: BPlusTreeNode): void {
+  private splitLeafAndPropagate(leaf: BPlusTreeNode, events?: TreeMutationEvent[]): void {
     const splitPoint = Math.floor(leaf.keys.length / 2);
     const newLeaf = this.createNode(true, leaf.parent);
 
@@ -176,14 +248,22 @@ export class BPlusTree {
 
     const promotedKey = newLeaf.keys[0];
     const promotedPk = newLeaf.data[0][0].id;
-    this.insertIntoParent(leaf, promotedKey, promotedPk, newLeaf);
+    events?.push({
+      kind: 'split',
+      nodeIds: [leaf.id, newLeaf.id],
+      keys: [promotedKey],
+      summary: `叶子页 ${leaf.id} 分裂出 ${newLeaf.id}，提升分隔键 ${promotedKey}`,
+    });
+
+    this.insertIntoParent(leaf, promotedKey, promotedPk, newLeaf, events);
   }
 
   private insertIntoParent(
     leftNode: BPlusTreeNode,
     promotedKey: number,
     promotedPk: number,
-    rightNode: BPlusTreeNode
+    rightNode: BPlusTreeNode,
+    events?: TreeMutationEvent[]
   ): void {
     const parent: BPlusTreeNode | null = leftNode.parent;
     if (!parent) {
@@ -209,11 +289,11 @@ export class BPlusTree {
     rightNode.parent = parent;
 
     if (parent.keys.length > this.order - 1) {
-      this.splitInternalAndPropagate(parent);
+      this.splitInternalAndPropagate(parent, events);
     }
   }
 
-  private splitInternalAndPropagate(node: BPlusTreeNode): void {
+  private splitInternalAndPropagate(node: BPlusTreeNode, events?: TreeMutationEvent[]): void {
     const splitPoint = Math.floor(node.keys.length / 2);
     const promotedKey = node.keys[splitPoint];
     const promotedPk = !this.uniqueKeys ? (node.separatorPks?.[splitPoint] ?? 0) : 0;
@@ -233,7 +313,14 @@ export class BPlusTree {
       child.parent = newInternal;
     });
 
-    this.insertIntoParent(node, promotedKey, promotedPk, newInternal);
+    events?.push({
+      kind: 'split',
+      nodeIds: [node.id, newInternal.id],
+      keys: [promotedKey],
+      summary: `内部页 ${node.id} 分裂出 ${newInternal.id}，提升分隔键 ${promotedKey}`,
+    });
+
+    this.insertIntoParent(node, promotedKey, promotedPk, newInternal, events);
   }
 
   // ==================== ROUTING & SEARCH OPERATIONS ====================
@@ -262,8 +349,10 @@ export class BPlusTree {
   private findLowerBoundLeaf(
     key: number,
     visitedNodeIds?: string[],
-    steps?: string[]
+    steps?: string[],
+    traceSteps?: SearchTraceStep[]
   ): BPlusTreeNode {
+    const treeKind: 'primary' | 'secondary' = this.uniqueKeys ? 'primary' : 'secondary';
     let current = this.root;
     while (!current.isLeaf) {
       visitedNodeIds?.push(current.id);
@@ -274,9 +363,13 @@ export class BPlusTree {
         i++;
       }
       const nextChild = current.children[i];
-      steps?.push(
-        `访问内部页 ${current.id} (keys: [${current.keys.join(', ')}]) -> 路由至子节点 ${nextChild.id}`
-      );
+      const message = `访问内部页 ${current.id} (keys: [${current.keys.join(', ')}]) -> 路由至子节点 ${nextChild.id}`;
+      steps?.push(message);
+      traceSteps?.push({
+        tree: treeKind,
+        nodeId: current.id,
+        message,
+      });
       current = nextChild;
     }
     visitedNodeIds?.push(current.id);
@@ -294,25 +387,46 @@ export class BPlusTree {
   search(key: number): SearchResult {
     assertFiniteKey(key, 'key');
 
+    const treeKind: 'primary' | 'secondary' = this.uniqueKeys ? 'primary' : 'secondary';
     const visitedNodeIds: string[] = [];
     const steps: string[] = [];
+    const traceSteps: SearchTraceStep[] = [];
     const rows: TableRow[] = [];
 
-    let leaf: BPlusTreeNode | null = this.findLowerBoundLeaf(key, visitedNodeIds, steps);
+    let leaf: BPlusTreeNode | null = this.findLowerBoundLeaf(
+      key,
+      visitedNodeIds,
+      steps,
+      traceSteps
+    );
 
     if (this.uniqueKeys) {
       const idx = leaf.keys.indexOf(key);
       if (idx !== -1) {
         rows.push(...leaf.data[idx]);
-        steps.push(`访问叶子页 ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> 命中 key=${key}`);
+        const message = `访问叶子页 ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> 命中 key=${key}`;
+        steps.push(message);
+        traceSteps.push({
+          tree: treeKind,
+          nodeId: leaf.id,
+          message,
+          matchedKeys: [key],
+        });
       } else {
-        steps.push(`访问叶子页 ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> 未命中 key=${key}`);
+        const message = `访问叶子页 ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> 未命中 key=${key}`;
+        steps.push(message);
+        traceSteps.push({
+          tree: treeKind,
+          nodeId: leaf.id,
+          message,
+        });
       }
     } else {
       let isFirstLeaf = true;
       while (leaf) {
         let hitCount = 0;
         let passedTarget = false;
+        const matchedKeys: number[] = [];
         for (let i = 0; i < leaf.keys.length; i++) {
           const k = leaf.keys[i];
           if (k > key) {
@@ -321,15 +435,21 @@ export class BPlusTree {
           }
           if (k === key) {
             rows.push(...leaf.data[i]);
+            matchedKeys.push(k);
             hitCount++;
           }
         }
         const prefix = isFirstLeaf ? '访问叶子页' : '沿叶子链表 next 访问';
-        steps.push(
-          `${prefix} ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> ${
-            hitCount > 0 ? `命中 ${hitCount} 条` : '无匹配记录'
-          }`
-        );
+        const message = `${prefix} ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> ${
+          hitCount > 0 ? `命中 ${hitCount} 条` : '无匹配记录'
+        }`;
+        steps.push(message);
+        traceSteps.push({
+          tree: treeKind,
+          nodeId: leaf.id,
+          message,
+          ...(matchedKeys.length > 0 ? { matchedKeys } : {}),
+        });
         if (passedTarget || !leaf.next) {
           break;
         }
@@ -346,6 +466,10 @@ export class BPlusTree {
       pageIOs: visitedNodeIds.length,
       backToTableIOs: 0,
       steps,
+      primaryVisitedNodeIds: this.uniqueKeys ? [...visitedNodeIds] : [],
+      secondaryVisitedNodeIds: this.uniqueKeys ? [] : [...visitedNodeIds],
+      traceSteps,
+      coveringIndexEligible: !this.uniqueKeys,
     };
   }
 
@@ -361,19 +485,31 @@ export class BPlusTree {
         pageIOs: 0,
         backToTableIOs: 0,
         steps: [`范围无效：min (${min}) 大于 max (${max})`],
+        primaryVisitedNodeIds: [],
+        secondaryVisitedNodeIds: [],
+        traceSteps: [],
+        coveringIndexEligible: !this.uniqueKeys,
       };
     }
 
+    const treeKind: 'primary' | 'secondary' = this.uniqueKeys ? 'primary' : 'secondary';
     const visitedNodeIds: string[] = [];
     const steps: string[] = [];
+    const traceSteps: SearchTraceStep[] = [];
     const rows: TableRow[] = [];
 
-    let leaf: BPlusTreeNode | null = this.findLowerBoundLeaf(min, visitedNodeIds, steps);
+    let leaf: BPlusTreeNode | null = this.findLowerBoundLeaf(
+      min,
+      visitedNodeIds,
+      steps,
+      traceSteps
+    );
     let isFirstLeaf = true;
 
     while (leaf) {
       let hitCount = 0;
       let passedMax = false;
+      const matchedKeys: number[] = [];
       for (let i = 0; i < leaf.keys.length; i++) {
         const k = leaf.keys[i];
         if (k > max) {
@@ -382,13 +518,19 @@ export class BPlusTree {
         }
         if (k >= min) {
           rows.push(...leaf.data[i]);
+          matchedKeys.push(k);
           hitCount++;
         }
       }
       const prefix = isFirstLeaf ? '访问起始叶子页' : '沿叶子链表 next 扫描';
-      steps.push(
-        `${prefix} ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> 收集 ${hitCount} 条`
-      );
+      const message = `${prefix} ${leaf.id} (keys: [${leaf.keys.join(', ')}]) -> 收集 ${hitCount} 条`;
+      steps.push(message);
+      traceSteps.push({
+        tree: treeKind,
+        nodeId: leaf.id,
+        message,
+        ...(matchedKeys.length > 0 ? { matchedKeys } : {}),
+      });
       if (passedMax || !leaf.next) {
         break;
       }
@@ -404,6 +546,10 @@ export class BPlusTree {
       pageIOs: visitedNodeIds.length,
       backToTableIOs: 0,
       steps,
+      primaryVisitedNodeIds: this.uniqueKeys ? [...visitedNodeIds] : [],
+      secondaryVisitedNodeIds: this.uniqueKeys ? [] : [...visitedNodeIds],
+      traceSteps,
+      coveringIndexEligible: !this.uniqueKeys,
     };
   }
 
@@ -412,7 +558,14 @@ export class BPlusTree {
 
     const secResult = secTree.search(age);
     const visitedNodeIds = [...secResult.visitedNodeIds];
+    const secondaryVisitedNodeIds = [...secResult.visitedNodeIds];
+    const primaryVisitedNodeIds: string[] = [];
     const steps = secResult.steps.map(step => `[二级索引] ${step}`);
+    const traceSteps: SearchTraceStep[] = (secResult.traceSteps ?? []).map(step => ({
+      ...step,
+      tree: 'secondary',
+      message: `[二级索引] ${step.message}`,
+    }));
 
     if (!secResult.found) {
       steps.push(`二级索引未命中 age=${age}，无需回表（逻辑读 ${secResult.pageIOs} 页）`);
@@ -423,6 +576,10 @@ export class BPlusTree {
         pageIOs: secResult.pageIOs,
         backToTableIOs: 0,
         steps,
+        primaryVisitedNodeIds,
+        secondaryVisitedNodeIds,
+        traceSteps,
+        coveringIndexEligible: true,
       };
     }
 
@@ -446,7 +603,16 @@ export class BPlusTree {
       const pkResult = pkTree.search(pk);
       backToTableIOs += pkResult.pageIOs;
       visitedNodeIds.push(...pkResult.visitedNodeIds);
+      primaryVisitedNodeIds.push(...pkResult.visitedNodeIds);
       steps.push(`[回表 PK=${pk}] ${pkResult.steps.join(' -> ')}`);
+      for (const pkStep of pkResult.traceSteps ?? []) {
+        traceSteps.push({
+          ...pkStep,
+          tree: 'primary',
+          isBackToTable: true,
+          message: `[回表 PK=${pk}] ${pkStep.message}`,
+        });
+      }
       rows.push(...pkResult.rows);
     }
 
@@ -462,12 +628,26 @@ export class BPlusTree {
       pageIOs: totalPageIOs,
       backToTableIOs,
       steps,
+      primaryVisitedNodeIds,
+      secondaryVisitedNodeIds,
+      traceSteps,
+      coveringIndexEligible: true,
     };
   }
 
   // ==================== DELETE OPERATIONS ====================
 
   delete(key: number, row?: TableRow): void {
+    this.deleteInternal(key, row);
+  }
+
+  deleteWithEvents(key: number, row?: TableRow): TreeMutationResult {
+    const events: TreeMutationEvent[] = [];
+    const mutated = this.deleteInternal(key, row, events);
+    return { mutated, events };
+  }
+
+  private deleteInternal(key: number, row?: TableRow, events?: TreeMutationEvent[]): boolean {
     assertFiniteKey(key, 'key');
     if (row && !this.uniqueKeys) {
       assertFiniteKey(row.id, 'primary key (row.id)');
@@ -476,28 +656,49 @@ export class BPlusTree {
     if (row) {
       const leaf = this.findLeafForComposite(key, row.id);
       const deleted = this.deleteSpecificRowFromLeaf(leaf, key, row);
-      if (!deleted) return;
-      this.rebalanceAndRefreshAfterDelete(leaf);
-      return;
+      if (!deleted) return false;
+      events?.push({
+        kind: 'delete',
+        nodeIds: [leaf.id],
+        keys: [key],
+        summary: `从叶子页 ${leaf.id} 删除键 ${key}`,
+      });
+      this.rebalanceAndRefreshAfterDelete(leaf, events);
+      return true;
     }
 
     // Delete all entries with this key (for secondary indexes, matching keys may span multiple leaves)
     if (this.uniqueKeys) {
       const leaf = this.findLeafForComposite(key, 0);
       const deleted = this.deleteKeyFromLeaf(leaf, key);
-      if (!deleted) return;
-      this.rebalanceAndRefreshAfterDelete(leaf);
-      return;
+      if (!deleted) return false;
+      events?.push({
+        kind: 'delete',
+        nodeIds: [leaf.id],
+        keys: [key],
+        summary: `从叶子页 ${leaf.id} 删除键 ${key}`,
+      });
+      this.rebalanceAndRefreshAfterDelete(leaf, events);
+      return true;
     }
 
+    let deletedAny = false;
     while (true) {
       const target = this.findFirstEntryForKey(key);
       if (!target) break;
       const { leaf, index } = target;
       leaf.keys.splice(index, 1);
       leaf.data.splice(index, 1);
-      this.rebalanceAndRefreshAfterDelete(leaf);
+      deletedAny = true;
+      events?.push({
+        kind: 'delete',
+        nodeIds: [leaf.id],
+        keys: [key],
+        summary: `从叶子页 ${leaf.id} 删除键 ${key}`,
+      });
+      this.rebalanceAndRefreshAfterDelete(leaf, events);
     }
+    return deletedAny;
   }
 
   private findFirstEntryForKey(key: number): { leaf: BPlusTreeNode; index: number } | null {
@@ -541,11 +742,14 @@ export class BPlusTree {
     return true;
   }
 
-  private rebalanceAndRefreshAfterDelete(leaf: BPlusTreeNode): void {
+  private rebalanceAndRefreshAfterDelete(
+    leaf: BPlusTreeNode,
+    events?: TreeMutationEvent[]
+  ): void {
     const affectedNodes: BPlusTreeNode[] = [leaf];
 
     if (leaf.keys.length < this.minKeys && leaf !== this.root) {
-      const underflowAffected = this.handleUnderflow(leaf);
+      const underflowAffected = this.handleUnderflow(leaf, events);
       affectedNodes.push(...underflowAffected);
     }
 
@@ -574,7 +778,10 @@ export class BPlusTree {
     return false;
   }
 
-  private handleUnderflow(startNode: BPlusTreeNode): BPlusTreeNode[] {
+  private handleUnderflow(
+    startNode: BPlusTreeNode,
+    events?: TreeMutationEvent[]
+  ): BPlusTreeNode[] {
     const affected: BPlusTreeNode[] = [];
     let node: BPlusTreeNode | null = startNode;
 
@@ -586,24 +793,56 @@ export class BPlusTree {
       if (childIdx < 0) break;
 
       if (childIdx > 0 && parent.children[childIdx - 1].keys.length > this.minKeys) {
+        const leftSibling = parent.children[childIdx - 1];
+        const borrowedKey = leftSibling.keys[leftSibling.keys.length - 1];
         this.borrowFromLeft(parent, childIdx);
+        events?.push({
+          kind: 'borrow',
+          nodeIds: [node.id, leftSibling.id],
+          keys: borrowedKey !== undefined ? [borrowedKey] : [],
+          summary: `${node.isLeaf ? '叶子页' : '内部页'} ${node.id} 从左兄弟 ${leftSibling.id} 借入键 ${borrowedKey}`,
+        });
         affected.push(node, parent);
         break;
       }
 
       if (childIdx < parent.children.length - 1 && parent.children[childIdx + 1].keys.length > this.minKeys) {
         const rightSibling = parent.children[childIdx + 1];
+        const borrowedKey = rightSibling.keys[0];
         this.borrowFromRight(parent, childIdx);
+        events?.push({
+          kind: 'borrow',
+          nodeIds: [node.id, rightSibling.id],
+          keys: borrowedKey !== undefined ? [borrowedKey] : [],
+          summary: `${node.isLeaf ? '叶子页' : '内部页'} ${node.id} 从右兄弟 ${rightSibling.id} 借入键 ${borrowedKey}`,
+        });
         affected.push(node, rightSibling, parent);
         break;
       }
 
       if (childIdx > 0) {
         const leftSibling = parent.children[childIdx - 1];
+        const mergedKey = parent.keys[childIdx - 1];
+        const removedId = node.id;
         this.mergeWithLeft(parent, childIdx);
+        events?.push({
+          kind: 'merge',
+          nodeIds: [leftSibling.id],
+          keys: mergedKey !== undefined ? [mergedKey] : [],
+          summary: `${node.isLeaf ? '叶子页' : '内部页'} ${removedId} 并入左兄弟 ${leftSibling.id}（移除分隔键 ${mergedKey}）`,
+        });
         affected.push(leftSibling, parent);
       } else {
+        const rightSibling = parent.children[childIdx + 1];
+        const mergedKey = parent.keys[childIdx];
+        const removedId = rightSibling.id;
         this.mergeWithRight(parent, childIdx);
+        events?.push({
+          kind: 'merge',
+          nodeIds: [node.id],
+          keys: mergedKey !== undefined ? [mergedKey] : [],
+          summary: `${node.isLeaf ? '叶子页' : '内部页'} ${removedId} 并入左节点 ${node.id}（移除分隔键 ${mergedKey}）`,
+        });
         affected.push(node, parent);
       }
 

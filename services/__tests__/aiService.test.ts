@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AIProvider, type AIConfig } from '../../types';
 
-const { googleGenAIMock, generateContentMock } = vi.hoisted(() => ({
+const { googleGenAIMock, generateContentMock, generateContentStreamMock } = vi.hoisted(() => ({
   googleGenAIMock: vi.fn(),
   generateContentMock: vi.fn(),
+  generateContentStreamMock: vi.fn(),
 }));
 
 vi.mock('@google/genai', () => ({
@@ -91,6 +92,7 @@ describe('AIService', () => {
       return {
         models: {
           generateContent: generateContentMock,
+          generateContentStream: generateContentStreamMock,
         },
       };
     });
@@ -408,5 +410,208 @@ describe('AIService', () => {
 
     await vi.advanceTimersByTimeAsync(200);
     await assertion;
+  });
+
+  describe('generateExplanationStream', () => {
+    function createChunkedStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) {
+            controller.enqueue(chunk);
+          }
+          controller.close();
+        },
+      });
+    }
+
+    it('Gemini generateContentStream 逐块回调并拼接完整文本', async () => {
+      async function* fakeStream() {
+        yield { text: '你好' };
+        yield { text: '' };
+        yield { text: '，B+ 树' };
+        yield { text: '已分析完成。' };
+      }
+      generateContentStreamMock.mockResolvedValue(fakeStream());
+
+      const deltas: string[] = [];
+      const service = new AIService(geminiConfig);
+      const result = await service.generateExplanationStream('解释结构', 'ctx', {
+        systemInstruction: 'sys',
+        onChunk: delta => deltas.push(delta),
+      });
+
+      expect(deltas).toEqual(['你好', '，B+ 树', '已分析完成。']);
+      expect(result).toBe('你好，B+ 树已分析完成。');
+      expect(generateContentStreamMock).toHaveBeenCalledWith({
+        model: 'gemini-2.5-flash',
+        contents: '上下文数据:\nctx\n\n用户问题:\n解释结构',
+        config: expect.objectContaining({
+          systemInstruction: 'sys',
+          abortSignal: expect.any(AbortSignal),
+        }),
+      });
+    });
+
+    it('Gemini 流式返回空内容时应抛出 INVALID_RESPONSE', async () => {
+      async function* emptyStream() {
+        yield { text: '   ' };
+      }
+      generateContentStreamMock.mockResolvedValue(emptyStream());
+
+      const service = new AIService(geminiConfig);
+      await expect(
+        service.generateExplanationStream('p', 'c', { onChunk: () => {} })
+      ).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    });
+
+    it('Gemini 流式支持外部 AbortSignal 中止与 timeoutMs 超时', async () => {
+      const controller = new AbortController();
+      async function* slowStream() {
+        yield { text: '第一段' };
+        controller.abort();
+        yield { text: '不应到达' };
+      }
+      generateContentStreamMock.mockResolvedValue(slowStream());
+
+      const deltas: string[] = [];
+      const service = new AIService(geminiConfig);
+      await expect(
+        service.generateExplanationStream('p', 'c', {
+          signal: controller.signal,
+          onChunk: delta => deltas.push(delta),
+        })
+      ).rejects.toMatchObject({ code: 'ABORTED' });
+      expect(deltas).toEqual(['第一段']);
+
+      vi.useFakeTimers();
+      generateContentStreamMock.mockImplementation(() => new Promise(() => {}));
+      const pending = service.generateExplanationStream('p', 'c', {
+        timeoutMs: 180,
+        onChunk: () => {},
+      });
+      const assertion = expect(pending).rejects.toMatchObject({ code: 'TIMEOUT' });
+      await vi.advanceTimersByTimeAsync(180);
+      await assertion;
+    });
+
+    it('OpenAI SSE 正确处理跨 chunk 拆行、UTF-8 多字节、CRLF、注释行与 [DONE]', async () => {
+      const encoder = new TextEncoder();
+      const rawSse = [
+        ': keep-alive\r\n',
+        'data: {"choices":[{"delta":{"content":"InnoDB "}}]}\r\n',
+        '\r\n',
+        'data: {"choices":[{"delta":{"content":"聚簇索引"}}]}\r\n',
+        'data: {"choices":[{"delta":{}}]}\r\n',
+        'data: [DONE]\r\n',
+        'data: {"choices":[{"delta":{"content":"不应读取"}}]}\r\n',
+      ].join('');
+      const bytes = encoder.encode(rawSse);
+
+      // Slice into small arbitrary chunks to split CRLF, JSON lines, and multi-byte UTF-8 chars
+      const chunks: Uint8Array[] = [];
+      for (let i = 0; i < bytes.length; i += 7) {
+        chunks.push(bytes.slice(i, i + 7));
+      }
+
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(createChunkedStream(chunks), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+        })
+      );
+      globalThis.fetch = fetchMock;
+
+      const deltas: string[] = [];
+      const service = new AIService(siliconFlowConfig);
+      const result = await service.generateExplanationStream('解释', 'ctx', {
+        onChunk: delta => deltas.push(delta),
+      });
+
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body).stream).toBe(true);
+      expect(deltas.join('')).toBe('InnoDB 聚簇索引');
+      expect(result).toBe('InnoDB 聚簇索引');
+    });
+
+    it('OpenAI SSE 遇到 data.error 或 HTTP 错误应抛出结构化错误', async () => {
+      const encoder = new TextEncoder();
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(
+          createChunkedStream([encoder.encode('data: {"error":{"message":"rate limit"}}\n\n')]),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }
+        )
+      );
+
+      const service = new AIService(siliconFlowConfig);
+      await expect(
+        service.generateExplanationStream('p', 'c', { onChunk: () => {} })
+      ).rejects.toMatchObject({
+        code: 'API_ERROR',
+        message: expect.stringContaining('rate limit'),
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response('Server Busy', {
+          status: 503,
+          statusText: 'Service Unavailable',
+        })
+      );
+      await expect(
+        service.generateExplanationStream('p', 'c', { onChunk: () => {} })
+      ).rejects.toMatchObject({
+        code: 'HTTP_ERROR',
+        status: 503,
+      });
+    });
+
+    it('OpenAI 流式请求收到普通 application/json 响应时兼容降级并回调 onChunk', async () => {
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ choices: [{ message: { content: 'fallback json text' } }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+      const deltas: string[] = [];
+      const service = new AIService(siliconFlowConfig);
+      const result = await service.generateExplanationStream('p', 'c', {
+        onChunk: delta => deltas.push(delta),
+      });
+
+      expect(deltas).toEqual(['fallback json text']);
+      expect(result).toBe('fallback json text');
+    });
+
+    it('OpenAI SSE 支持外部 Abort 取消进行中的流', async () => {
+      const encoder = new TextEncoder();
+      const controller = new AbortController();
+      const stream = new ReadableStream<Uint8Array>({
+        start(streamCtrl) {
+          streamCtrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"part1"}}]}\n\n'));
+        },
+      });
+
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      );
+
+      const deltas: string[] = [];
+      const service = new AIService(siliconFlowConfig);
+      const pending = service.generateExplanationStream('p', 'c', {
+        signal: controller.signal,
+        onChunk: delta => {
+          deltas.push(delta);
+          controller.abort();
+        },
+      });
+
+      await expect(pending).rejects.toMatchObject({ code: 'ABORTED' });
+      expect(deltas).toEqual(['part1']);
+    });
   });
 });
