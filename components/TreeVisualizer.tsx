@@ -1,30 +1,25 @@
 import React, { useMemo, useState, useRef, useEffect, useCallback, useId } from 'react';
 import * as d3 from 'd3';
 import { RotateCcw, Download, Image as ImageIcon } from 'lucide-react';
-import { BPlusTreeNode } from '../types';
+import {
+  BPlusTreeNode,
+  DisplayDensity,
+  OrderOption,
+  ThemeMode,
+  TreeMutationEvent,
+  TreeMutationKind,
+  TreeStats,
+} from '../types';
 import { exportPngFile, exportSvgFile } from '../utils/exportSvg';
 
-export type OrderOption = 3 | 4 | 5;
-export type DisplayDensity = 'detail' | 'compact';
-export type ThemeMode = 'light' | 'dark';
-export type TreeMutationKind = 'insert' | 'delete' | 'split' | 'borrow' | 'merge';
-
-export interface TreeMutationEvent {
-  kind: TreeMutationKind;
-  nodeIds: string[];
-  keys: number[];
-  summary: string;
-}
-
-export interface TreeStats {
-  order: number;
-  height: number;
-  totalPages: number;
-  leafPages: number;
-  internalPages: number;
-  totalKeys: number;
-  avgFillFactor: number;
-}
+export type {
+  DisplayDensity,
+  OrderOption,
+  ThemeMode,
+  TreeMutationEvent,
+  TreeMutationKind,
+  TreeStats,
+};
 
 export interface TreeVisualizerProps {
   root: BPlusTreeNode;
