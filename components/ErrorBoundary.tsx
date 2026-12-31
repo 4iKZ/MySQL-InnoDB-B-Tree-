@@ -44,18 +44,18 @@ class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundarySta
       return (
         <div
           role="alert"
-          className="min-h-screen bg-slate-50 flex items-center justify-center p-6 text-gray-800"
+          className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6 text-gray-800 dark:text-slate-100"
         >
-          <div className="max-w-md w-full bg-white border border-red-200 rounded-xl shadow-sm p-6 text-center space-y-4">
-            <div className="w-12 h-12 rounded-full bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+          <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/60 rounded-xl shadow-sm p-6 text-center space-y-4">
+            <div className="w-12 h-12 rounded-full bg-red-50 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center mx-auto">
               <AlertTriangle className="w-6 h-6" />
             </div>
             <div className="space-y-1">
-              <h1 className="text-lg font-bold text-gray-900">页面渲染出错</h1>
-              <p className="text-sm text-gray-600">应用遇到了意外错误，您可以尝试重试或刷新页面。</p>
+              <h1 className="text-lg font-bold text-gray-900 dark:text-slate-100">页面渲染出错</h1>
+              <p className="text-sm text-gray-600 dark:text-slate-400">应用遇到了意外错误，您可以尝试重试或刷新页面。</p>
             </div>
             {this.state.errorMessage && (
-              <p className="text-xs font-mono text-red-700 bg-red-50 border border-red-100 rounded-lg p-3 break-words text-left">
+              <p className="text-xs font-mono text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-100 dark:border-red-900/60 rounded-lg p-3 break-words text-left">
                 {this.state.errorMessage}
               </p>
             )}
@@ -63,14 +63,14 @@ class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundarySta
               <button
                 type="button"
                 onClick={this.handleReset}
-                className="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition-colors"
+                className="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 dark:border-slate-700 text-gray-700 dark:text-slate-200 hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors"
               >
                 重试
               </button>
               <button
                 type="button"
                 onClick={this.handleReload}
-                className="px-4 py-2 text-sm font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors flex items-center gap-1.5"
+                className="px-4 py-2 text-sm font-medium rounded-lg bg-indigo-600 dark:bg-indigo-500 text-white hover:bg-indigo-700 dark:hover:bg-indigo-600 transition-colors flex items-center gap-1.5"
               >
                 <RefreshCw className="w-4 h-4" />
                 刷新页面
