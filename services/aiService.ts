@@ -1,4 +1,3 @@
-import { GoogleGenAI } from "@google/genai";
 import { AIConfig, AIProvider } from "../types";
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
@@ -237,6 +236,8 @@ export class AIService {
     signal: AbortSignal,
     timeoutMs: number
   ): Promise<string> {
+    const { GoogleGenAI } = await import("@google/genai");
+
     const httpOptions: { baseUrl?: string; timeout?: number } = {};
     if (baseUrl) {
       httpOptions.baseUrl = baseUrl;

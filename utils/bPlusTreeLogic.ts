@@ -217,7 +217,7 @@ export class BPlusTree {
     let node: BPlusTreeNode | null = startNode;
 
     while (node && node !== this.root && node.keys.length < MIN_KEYS) {
-      const parent = node.parent;
+      const parent: BPlusTreeNode | null = node.parent;
       if (!parent) return;
 
       const childIdx = parent.children.indexOf(node);
@@ -364,7 +364,7 @@ export class BPlusTree {
     let node: BPlusTreeNode | null = startNode;
 
     while (node && node.parent) {
-      const parent = node.parent;
+      const parent: BPlusTreeNode | null = node.parent;
       const idx = parent.children.indexOf(node);
       if (idx < 0) return;
 
